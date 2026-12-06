@@ -1,0 +1,12 @@
+.vs/
+bin/
+obj/
+*.exe
+*.dll
+*.pdb
+*.log
+*.user
+*.suo
+settings.json
+settings.json.bak
+DnsBackups/
