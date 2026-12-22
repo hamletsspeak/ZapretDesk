@@ -8,7 +8,11 @@ sealed class StrategyEvaluation {
     public StrategyResult Baseline;
     public StrategyResult[] Qualified=new StrategyResult[0];
 
-    internal static async Task<StrategyEvaluation> Compare(string root,string folder,string service,string[] files,string[] sites,
+    internal bool KeepDirectConnection(bool connect) {
+        return connect && Qualified.Length==0 && StrategyQuality.IsFullyStable(Baseline);
+    }
+
+    internal static async Task<StrategyEvaluation> Compare(string root,string folder,string version,string service,string[] files,string[] sites,
         Action<string,int,StrategyResult,bool> report,Action<string> stage,Action verifyNetwork,
         CancellationToken token,bool skipIfHealthy) {
         verifyNetwork();
@@ -20,7 +24,7 @@ sealed class StrategyEvaluation {
         if(skipIfHealthy && StrategyQuality.IsFullyStable(before))return evaluation;
 
         var results=new List<StrategyResult>();
-        await StrategyTrials.Run(root,folder,service,files,sites,(file,index,result)=>{
+        await StrategyTrials.Run(root,folder,version,service,files,sites,(file,index,result)=>{
             if(result!=null)results.Add(result);
             report(file,index,result,false);
         },token,checkNetwork:verifyNetwork).ConfigureAwait(false);
@@ -37,7 +41,7 @@ sealed class StrategyEvaluation {
 
         stage("Перепроверяем лучшие профили…");
         var confirmed=new List<StrategyResult>();
-        await StrategyTrials.Run(root,folder,service,finalists.Select(result=>result.File).ToArray(),sites,
+        await StrategyTrials.Run(root,folder,version,service,finalists.Select(result=>result.File).ToArray(),sites,
             (file,index,result)=>{
                 if(result==null){report(file,index,null,true);return;}
                 var first=finalists.First(item=>item.File==file);

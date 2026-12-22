@@ -36,10 +36,14 @@ partial class Program {
         return TestStrategies(candidates,applyBest,false);
     }
 
-    async Task TestStrategies(string[] candidates,bool applyBest,bool connect,bool showJournal=false) {
+    async Task TestStrategies(string[] candidates,bool applyBest,bool connect,bool showJournal=false,string trialTarget=null) {
         if(trialCancellation!=null||busy||syncing)return;
         if(candidates.Length==0){trialStatus="В каталоге нет подходящих профилей.";NotifyTrial();return;}
         string action=connect?"connect":applyBest?"pick":!showJournal&&candidates.Length==1?"one:"+EncodeProfile(candidates[0]):"all";
+        if(!connect) {
+            if(trialTarget==null)trialTarget=ServiceAutomation.PauseTarget(connectionState);
+            action="trial:"+trialTarget+":"+action;
+        }
 
         if(showJournal){
             trialJournal.Clear();
@@ -73,8 +77,9 @@ partial class Program {
         var source=new CancellationTokenSource();
         trialCancellation=source;
         var previous=runningStrategy;
-        bool previouslyAlive=previous!=null && previous.IsRunning;
-        string folder=core.Settings.Folder,service=core.Settings.Service;
+        var oldReference=watchReference;
+        bool restore=previous!=null && previous.IsRunning;
+        string folder=core.Settings.Folder,version=core.Settings.Release,service=core.Settings.Service;
         if(!string.Equals(folder,trialFolder,StringComparison.OrdinalIgnoreCase))trialResults.Clear();
         trialFolder=folder;
         if(showJournal){
@@ -87,8 +92,9 @@ partial class Program {
             source.Token.ThrowIfCancellationRequested();
             if(previous!=null) {
                 runningStrategy=null;
-                previous.Dispose();
-                await Task.Delay(650,source.Token);
+                Watch(null);
+                await previous.StopAndWait();
+                source.Token.ThrowIfCancellationRequested();
             }
             string last=core.Settings.LastWorkingStrategy;
             if(string.Equals(folder,core.Settings.LastWorkingFolder,StringComparison.OrdinalIgnoreCase) &&
@@ -114,13 +120,14 @@ partial class Program {
             Action verify=()=>VerifySameNetwork(network);
             StrategyEvaluation evaluation=null;
             Func<Task> runner=async ()=>{
-                evaluation=await StrategyEvaluation.Compare(core.Home,folder,service,candidates,core.Sites,
+                evaluation=await StrategyEvaluation.Compare(core.Home,folder,version,service,candidates,core.Sites,
                     progress,stages,verify,token,applyBest).ConfigureAwait(false);
             };
-            await Task.Run(()=>connect?runner():ServiceAutomation.RunWithServicePaused(service,runner,token));
+            await Task.Run(()=>connect?runner():ServiceAutomation.RunWithServicePaused(service,trialTarget,runner,token));
             token.ThrowIfCancellationRequested();
             var best=evaluation.Qualified.FirstOrDefault();
             if(best==null) {
+                if(evaluation.KeepDirectConnection(connect)){restore=false;engineFailed=false;}
                 trialStatus=StrategyQuality.IsFullyStable(evaluation.Baseline)
                     ?"Без тестового профиля все сайты доступны. Переключение не нужно."
                     :"Устойчивого улучшения не найдено. Результаты отдельных тестов видны в каталоге.";
@@ -131,7 +138,10 @@ partial class Program {
                 if(connect){
                     var verified=await StartQualified(evaluation,folder,verify,token);
                     if(verified==null)throw new InvalidOperationException("При повторном запуске улучшение не подтвердилось.");
-                    if(token.IsCancellationRequested){verified.Item1.Dispose();token.ThrowIfCancellationRequested();}
+                    if(token.IsCancellationRequested){
+                        using(verified.Item1)await verified.Item1.StopAndWait();
+                        token.ThrowIfCancellationRequested();
+                    }
                     runningStrategy=verified.Item1;
                     best=verified.Item2;
                     Watch(best);
@@ -141,14 +151,17 @@ partial class Program {
                 core.Settings.LastWorkingStrategy=best.File;
                 core.Settings.LastWorkingFolder=folder;
                 core.Settings.LastWorkingNetwork=network.Fingerprint;
-                try {core.Save();}catch {
+                Exception saveError=null;
+                try {core.Save();}catch(Exception error) {saveError=error;}
+                if(saveError!=null) {
                     core.Settings=old;
                     if(connect && runningStrategy!=null) {
-                        runningStrategy.Dispose();
+                        var rejected=runningStrategy;
                         runningStrategy=null;
                         Watch(null);
+                        using(rejected)await rejected.StopAndWait();
                     }
-                    throw;
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(saveError).Throw();
                 }
                 chosen=best.File;
                 trialStatus=(connect?"Запущена ":"Выбрана ")+Path.GetFileNameWithoutExtension(best.File)+" · "+best.Summary;
@@ -164,7 +177,7 @@ partial class Program {
             core.Log("[Ошибка] Проверка стратегий: "+trialStatus);
         }
         try {
-            if(previouslyAlive && runningStrategy==null && !closeAfterTrial) {
+            if(restore && runningStrategy==null && !closeAfterTrial) {
                 if(fullTrialActive){
                     string summary=trialStatus;
                     RecordTrial("Восстанавливаем предыдущий профиль…");
@@ -172,20 +185,21 @@ partial class Program {
                 }
                 var current=await Task.Run(()=>NetworkContext.Read());
                 if(NetworkHold(current)==null && string.Equals(network.Fingerprint,current.Fingerprint,StringComparison.Ordinal))
-                    await RestoreManaged(previous);
+                    await RestoreManaged(previous,oldReference);
                 else core.Log("Предыдущий профиль не запущен после смены сети.");
             }
         } catch(Exception error) {
             trialStatus += " Не удалось восстановить предыдущий профиль: " + error.GetBaseException().Message;
             core.Log("[Ошибка] " + trialStatus);
         } finally {
+            if(previous!=null && previous!=runningStrategy)previous.Dispose();
             trialCancellation=null;
             source.Dispose();
             RecordTrial(trialStatus);
             fullTrialActive=false;
         }
         if(runningStrategy==null)Watch(null);
-        if(closeAfterTrial){w.Close();return;}
+        if(closeAfterTrial){ExitDesk();return;}
         if(connect) {
             managedMessage=runningStrategy!=null?null:trialStatus;
             if(runningStrategy!=null && !probingConnection) {

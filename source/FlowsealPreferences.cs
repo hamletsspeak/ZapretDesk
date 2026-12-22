@@ -29,75 +29,208 @@ internal sealed class FlowsealPreferences {
 
     static string ConfigPath(string home) { return Path.Combine(home, "flowseal-preferences.json"); }
 
-    static string ReadList(string path, string placeholder) {
-        if (!File.Exists(path)) return "";
-        var lines = File.ReadAllLines(path);
-        return string.Join(Environment.NewLine, lines.Where(line =>
+    static string[] Lines(byte[] bytes) {
+        var result = new List<string>();
+        if (bytes != null) {
+            using (var stream = new MemoryStream(bytes))
+            using (var reader = new StreamReader(stream, Utf8, true)) {
+                string line;
+                while ((line = reader.ReadLine()) != null) result.Add(line);
+            }
+        }
+        return result.ToArray();
+    }
+
+    static string ReadList(byte[] bytes, string placeholder) {
+        return string.Join(Environment.NewLine, Lines(bytes).Where(line =>
             !line.Trim().Equals(placeholder, StringComparison.OrdinalIgnoreCase) &&
             !line.Trim().Equals("# Never leave this file empty", StringComparison.OrdinalIgnoreCase)));
     }
 
-    static FlowsealPreferences ReadCurrent(string folder) {
-        var profile = new FlowsealPreferences {
-            Domains = ReadList(Path.Combine(folder, "lists", "list-general-user.txt"), PlaceholderDomain),
-            ExcludedDomains = ReadList(Path.Combine(folder, "lists", "list-exclude-user.txt"), PlaceholderDomain),
-            ExcludedAddresses = ReadList(Path.Combine(folder, "lists", "ipset-exclude-user.txt"), PlaceholderNetwork)
-        };
-        var flag = Path.Combine(folder, "utils", "game_filter.enabled");
-        if (!File.Exists(flag)) return profile;
-        foreach (var line in File.ReadLines(flag)) {
+    // Keep the bytes that were parsed, including the distinction between absent and empty.
+    sealed class EditedFile {
+        internal readonly string Path;
+        internal readonly byte[] Before;
+        internal bool MissingOrEmpty { get { return Before == null || Before.Length == 0; } }
+        internal byte[] After { get; private set; }
+
+        internal EditedFile(string path) {
+            Path = path;
+            Before = Read();
+        }
+
+        byte[] Read() {
+            try { return File.ReadAllBytes(Path); }
+            catch (FileNotFoundException) { return null; }
+        }
+
+        internal EditedFile With(byte[] content) {
+            After = content;
+            return this;
+        }
+
+        internal void Write(bool restore) {
+            var expected = restore ? After : Before;
+            var content = restore ? Before : After;
+            if (content == null) {
+                Verify(expected);
+                File.Delete(Path);
+                return;
+            }
+            string temp = Path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try {
+                File.WriteAllBytes(temp, content);
+                Verify(expected);
+                if (expected == null) File.Move(temp, Path);
+                else File.Replace(temp, Path, null);
+            } finally {
+                if (File.Exists(temp)) File.Delete(temp);
+            }
+        }
+
+        void Verify(byte[] expected) {
+            var current = Read();
+            if (expected == null ? current != null : current == null || !current.SequenceEqual(expected))
+                throw new Conflict(System.IO.Path.GetFileName(Path));
+        }
+    }
+
+    sealed class SettingsFiles {
+        internal readonly EditedFile Domains, Excluded, Addresses, Game;
+        internal readonly FlowsealPreferences Current;
+
+        internal SettingsFiles(string folder) {
+            if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(Path.Combine(folder, "lists")) ||
+                !Directory.Exists(Path.Combine(folder, "utils")))
+                throw new DirectoryNotFoundException("Каталог настроек Flowseal недоступен.");
+            Domains = new EditedFile(Path.Combine(folder, "lists", "list-general-user.txt"));
+            Excluded = new EditedFile(Path.Combine(folder, "lists", "list-exclude-user.txt"));
+            Addresses = new EditedFile(Path.Combine(folder, "lists", "ipset-exclude-user.txt"));
+            Game = new EditedFile(Path.Combine(folder, "utils", "game_filter.enabled"));
+            Current = new FlowsealPreferences {
+                Domains = ReadList(Domains.Before, PlaceholderDomain),
+                ExcludedDomains = ReadList(Excluded.Before, PlaceholderDomain),
+                ExcludedAddresses = ReadList(Addresses.Before, PlaceholderNetwork)
+            };
+            foreach (var line in Lines(Game.Before)) Current.ReadGameLine(line);
+        }
+
+        internal List<EditedFile> Changes(FlowsealPreferences next, bool ensureLists = false) {
+            var changes = new List<EditedFile>();
+            // A fresh working directory must contain all three files, even for empty lists.
+            if (next.Domains != Current.Domains || (ensureLists && Domains.MissingOrEmpty))
+                changes.Add(Domains.With(ListBytes(next.Domains, PlaceholderDomain)));
+            if (next.ExcludedDomains != Current.ExcludedDomains || (ensureLists && Excluded.MissingOrEmpty))
+                changes.Add(Excluded.With(ListBytes(next.ExcludedDomains, PlaceholderDomain)));
+            if (next.ExcludedAddresses != Current.ExcludedAddresses || (ensureLists && Addresses.MissingOrEmpty))
+                changes.Add(Addresses.With(ListBytes(next.ExcludedAddresses, PlaceholderNetwork)));
+            if (next.GameMode != Current.GameMode || next.Tcp != Current.Tcp || next.Udp != Current.Udp) {
+                // Preserve upstream options and comments. Also recognize the legacy bare mode directives.
+                var lines = Lines(Game.Before).Where(line => {
+                    var parts = line.Split(new[] { '=' }, 2);
+                    var key = parts[0].Trim().ToLowerInvariant();
+                    bool bare = parts.Length == 1 || string.IsNullOrWhiteSpace(parts[1]);
+                    if (key == "mode" || key == "all" || (bare && (key == "tcp" || key == "udp")))
+                        return next.GameMode == Current.GameMode;
+                    if (key == "tcp") return next.Tcp == Current.Tcp;
+                    if (key == "udp") return next.Udp == Current.Udp;
+                    return true;
+                }).ToList();
+                if (next.GameMode != Current.GameMode) lines.Add("mode=" + next.GameMode);
+                if (next.Tcp != Current.Tcp) lines.Add("tcp=" + next.Tcp);
+                if (next.Udp != Current.Udp) lines.Add("udp=" + next.Udp);
+                changes.Add(Game.With(Utf8.GetBytes(string.Join("\r\n", lines) + "\r\n")));
+            }
+            return changes;
+        }
+    }
+
+    void ReadGameLine(string line) {
             string[] pair = line.Split(new[] { '=' }, 2);
             string key = pair[0].Trim().ToLowerInvariant();
             string value = pair.Length > 1 ? pair[1].Trim().ToLowerInvariant() : "";
-            if (key == "mode" && ValidMode(value)) profile.GameMode = value;
-            if (key == "all" || ((key == "tcp" || key == "udp") && value.Length == 0)) profile.GameMode = key;
-            if (key == "tcp" && value.Length > 0) profile.Tcp = value;
-            if (key == "udp" && value.Length > 0) profile.Udp = value;
-        }
-        return profile;
-    }
-
-    static FlowsealPreferences ReadSaved(string home) {
-        var path = ConfigPath(home);
-        if (!File.Exists(path)) return null;
-        using (var stream = File.OpenRead(path))
-            return (FlowsealPreferences)Serializer.ReadObject(stream);
+            if (key == "mode") GameMode = ValidMode(value) ? value : "disabled";
+            if (key == "all" || ((key == "tcp" || key == "udp") && value.Length == 0)) GameMode = key;
+            if (key == "tcp" && value.Length > 0) Tcp = value;
+            if (key == "udp" && value.Length > 0) Udp = value;
     }
 
     internal static FlowsealPreferences Open(string home, string folder) {
-        return ReadSaved(home) ?? ReadCurrent(folder);
+        return new SettingsFiles(folder).Current;
     }
 
-    // Apply upgrades only after the user has configured these overrides in Zapret Desk.
-    internal static void Apply(string home, string folder) {
-        var profile = ReadSaved(home);
-        if (profile == null) return;
+    internal static void Apply(string home, string folder, string previousFolder = null) {
+        var manifest = new EditedFile(ConfigPath(home));
+        FlowsealPreferences profile;
+        if (Directory.Exists(previousFolder)) profile = new SettingsFiles(previousFolder).Current;
+        else {
+            if (manifest.Before == null) return;
+            using (var stream = new MemoryStream(manifest.Before))
+                profile = (FlowsealPreferences)Serializer.ReadObject(stream);
+        }
+        if (profile == null) throw new InvalidDataException("Сохранённые настройки Flowseal пусты.");
         profile.Validate();
-        Commit(profile.BuildFiles(folder));
+        var changes = new SettingsFiles(folder).Changes(profile, true);
+        changes.Add(manifest.With(profile.Serialize()));
+        Commit(changes);
     }
 
-    internal void Save(string home, string folder) {
-        Validate();
-        var files = BuildFiles(folder);
+    internal static void CopyTo(string sourceFolder, string destinationFolder) {
+        var profile = new SettingsFiles(sourceFolder).Current;
+        profile.Validate();
+        Commit(new SettingsFiles(destinationFolder).Changes(profile, true));
+    }
+
+    byte[] Serialize() {
         using (var stream = new MemoryStream()) {
             Serializer.WriteObject(stream, this);
-            files.Add(ConfigPath(home), stream.ToArray());
+            return stream.ToArray();
         }
-        Commit(files);
     }
 
-    Dictionary<string, byte[]> BuildFiles(string folder) {
-        var lists = Path.Combine(folder, "lists");
-        var utils = Path.Combine(folder, "utils");
-        if (!Directory.Exists(lists) || !Directory.Exists(utils))
-            throw new InvalidOperationException("Сначала загрузите сборку Flowseal.");
-        return new Dictionary<string, byte[]> {
-            { Path.Combine(lists, "list-general-user.txt"), ListBytes(Domains, PlaceholderDomain) },
-            { Path.Combine(lists, "list-exclude-user.txt"), ListBytes(ExcludedDomains, PlaceholderDomain) },
-            { Path.Combine(lists, "ipset-exclude-user.txt"), ListBytes(ExcludedAddresses, PlaceholderNetwork) },
-            { Path.Combine(utils, "game_filter.enabled"),
-                Utf8.GetBytes("mode=" + GameMode + "\r\ntcp=" + Tcp + "\r\nudp=" + Udp + "\r\n") }
+    internal sealed class Conflict : IOException {
+        internal Conflict(string fields) : base("Настройки изменились на диске (" + fields + "). Перечитайте значения и проверьте свои правки.") {}
+    }
+
+    internal void Save(string home, string folder, FlowsealPreferences original) {
+        var manifest = new EditedFile(ConfigPath(home));
+        var files = new SettingsFiles(folder);
+        var conflicts = new List<string>();
+        var merged = Merge(original, files.Current, conflicts, true);
+        if (conflicts.Count > 0) throw new Conflict(string.Join(", ", conflicts));
+        var changes = files.Changes(merged);
+        changes.Add(manifest.With(merged.Serialize()));
+        Commit(changes);
+    }
+
+    // On reload, adopt conflicting fields from disk while retaining the other edits in the dialog.
+    internal FlowsealPreferences Reload(FlowsealPreferences original, FlowsealPreferences current) {
+        return Merge(original, current, new List<string>(), false);
+    }
+
+    FlowsealPreferences Merge(FlowsealPreferences original, FlowsealPreferences current, List<string> conflicts, bool validate) {
+        return new FlowsealPreferences {
+            Domains = MergeField("домены", original.Domains, Domains, current.Domains, conflicts, validate, s => ValidateList(s,"Домены",NormalizeDomain)),
+            ExcludedDomains = MergeField("исключения доменов", original.ExcludedDomains, ExcludedDomains, current.ExcludedDomains, conflicts, validate, s => ValidateList(s,"Исключения доменов",NormalizeDomain)),
+            ExcludedAddresses = MergeField("исключения IP", original.ExcludedAddresses, ExcludedAddresses, current.ExcludedAddresses, conflicts, validate, s => ValidateList(s,"Исключения IP",NormalizeNetwork)),
+            GameMode = MergeField("режим фильтра", original.GameMode, GameMode, current.GameMode, conflicts, validate, ValidateMode),
+            Tcp = MergeField("порты TCP", original.Tcp, Tcp, current.Tcp, conflicts, validate, s => ValidatePorts(s,"TCP")),
+            Udp = MergeField("порты UDP", original.Udp, Udp, current.Udp, conflicts, validate, s => ValidatePorts(s,"UDP"))
         };
+    }
+
+    static string MergeField(string name, string original, string draft, string current, List<string> conflicts,
+        bool validate, Func<string,string> normalize) {
+        if (draft == original) return current;
+        var edited = validate ? normalize(draft) : draft;
+        if (current == original || current == edited) return edited;
+        conflicts.Add(name);
+        return current;
+    }
+
+    static string ValidateMode(string mode) {
+        if (!ValidMode(mode)) throw new FormatException("Неизвестный режим игрового фильтра.");
+        return mode;
     }
 
     static byte[] ListBytes(string value, string placeholder) {
@@ -107,7 +240,7 @@ internal sealed class FlowsealPreferences {
     }
 
     internal void Validate() {
-        if (!ValidMode(GameMode)) throw new FormatException("Неизвестный режим игрового фильтра.");
+        ValidateMode(GameMode);
         Tcp = ValidatePorts(Tcp, "TCP");
         Udp = ValidatePorts(Udp, "UDP");
         Domains = ValidateList(Domains, "Домены", NormalizeDomain);
@@ -189,37 +322,25 @@ internal sealed class FlowsealPreferences {
         return int.TryParse(text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out port) && port > 0 && port <= 65535;
     }
 
-    static void Commit(Dictionary<string, byte[]> files) {
-        var old = new Dictionary<string, byte[]>();
-        var committed = new List<string>();
-        foreach (var item in files) old.Add(item.Key, File.Exists(item.Key) ? File.ReadAllBytes(item.Key) : null);
+    static void Commit(List<EditedFile> files) {
+        var committed = new Stack<EditedFile>();
         try {
             foreach (var item in files) {
-                if (old[item.Key] != null && old[item.Key].SequenceEqual(item.Value)) continue;
-                AtomicWrite(item.Key, item.Value);
-                committed.Add(item.Key);
+                if (item.Before != null && item.Before.SequenceEqual(item.After)) continue;
+                item.Write(false);
+                committed.Push(item);
             }
         } catch (Exception error) {
-            try {
-                foreach (string path in Enumerable.Reverse(committed)) {
-                    if (old[path] == null) File.Delete(path);
-                    else AtomicWrite(path, old[path]);
-                }
-            } catch (Exception restoreError) {
-                throw new IOException("Сохранение прервано. Не удалось восстановить часть файлов Flowseal.", new AggregateException(error, restoreError));
+            if (committed.Count == 0) throw;
+            var failed = new List<string>();
+            foreach (var file in committed) {
+                try { file.Write(true); }
+                catch (Exception) { failed.Add(Path.GetFileName(file.Path)); }
             }
-            throw;
-        }
-    }
-
-    static void AtomicWrite(string path, byte[] content) {
-        string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try {
-            File.WriteAllBytes(temp, content);
-            if (File.Exists(path)) File.Replace(temp, path, null);
-            else File.Move(temp, path);
-        } finally {
-            if (File.Exists(temp)) File.Delete(temp);
+            if (failed.Count > 0)
+                throw new IOException("Сохранение прервано. Не удалось восстановить " + string.Join(", ", failed) + ". " + error.Message, error);
+            if (error is Conflict) throw;
+            throw new IOException("Сохранение прервано. Все внесённые изменения отменены. " + error.Message, error);
         }
     }
 }

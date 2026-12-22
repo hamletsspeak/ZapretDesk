@@ -12,12 +12,12 @@ internal static class FlowsealPreferencesView {
         Create(owner, core).ShowDialog();
     }
 
-    static Window Create(Window owner, DeskCore core) {
+    internal static Window Create(Window owner, DeskCore core) {
         string folder = core.Settings.Folder;
         var saved = FlowsealPreferences.Open(core.Home, folder);
         var dialog = new Window {
             Title = "Параметры Flowseal", Width = 780, Height = 632,
-            ResizeMode = ResizeMode.NoResize, ShowInTaskbar = false, WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            MinWidth = 360, MinHeight = 340, ShowInTaskbar = false, WindowStartupLocation = WindowStartupLocation.CenterOwner,
             FontFamily = owner.FontFamily, FontSize = 14
         };
         if (owner.IsLoaded) dialog.Owner = owner;
@@ -36,9 +36,17 @@ internal static class FlowsealPreferencesView {
         var outcome = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8) };
         outcome.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
         AutomationProperties.SetLiveSetting(outcome, AutomationLiveSetting.Polite);
-        footer.Children.Add(outcome);
-        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        var feedback = new ScrollViewer {
+            Content = outcome, MaxHeight = 88, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+        };
+        outcome.SizeChanged += delegate { feedback.ScrollToTop(); };
+        footer.Children.Add(feedback);
+        var buttons = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right };
         footer.Children.Add(buttons);
+        var reload = new Button { Content = "Перечитать с диска", Visibility = Visibility.Collapsed,
+            Padding = new Thickness(14, 8, 14, 8), Margin = new Thickness(0, 0, 8, 0) };
+        buttons.Children.Add(reload);
         var save = new Button { Content = "Сохранить", IsDefault = true, MinWidth = 112, Padding = new Thickness(14, 8, 14, 8) };
         save.Background=new SolidColorBrush(Color.FromRgb(191,231,133));
         save.Foreground=new SolidColorBrush(Color.FromRgb(24,32,21));
@@ -53,12 +61,13 @@ internal static class FlowsealPreferencesView {
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
         });
         Heading(fields, "Параметры Flowseal", 25);
-        Text(fields, "Сохраняются для следующих запусков и переносятся при обновлении Flowseal.", 0);
+        Text(fields, "Настройки используются при следующем запуске профиля. Для службы нажмите «Применить к службе» в её настройках.", 0);
 
         var game = Card(fields, dialog, "Игровой фильтр");
         var modeButtons = new WrapPanel { Margin = new Thickness(0, 5, 0, 9) };
         game.Children.Add(modeButtons);
         string mode = saved.GameMode;
+        var modes = new RadioButton[Modes.Length];
         for (int i = 0; i < Modes.Length; i++) {
             string value = Modes[i];
             var button = new RadioButton {
@@ -67,7 +76,7 @@ internal static class FlowsealPreferencesView {
             };
             button.SetResourceReference(RadioButton.ForegroundProperty, "Ink");
             button.Checked += (sender, args) => mode = value;
-            modeButtons.Children.Add(button);
+            modeButtons.Children.Add(modes[i] = button);
         }
         StackPanel left, right;
         Split(game, out left, out right);
@@ -81,27 +90,57 @@ internal static class FlowsealPreferencesView {
         var groups = new StackPanel[3];
         for (int i = 0; i < groups.Length; i++) {
             editors.ColumnDefinitions.Add(new ColumnDefinition());
+            editors.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             groups[i] = new StackPanel { Margin = new Thickness(i == 0 ? 0 : 7, 0, i == 2 ? 0 : 7, 0) };
             Grid.SetColumn(groups[i], i);
             editors.Children.Add(groups[i]);
         }
+        editors.SizeChanged += delegate {
+            bool stacked = editors.ActualWidth < 520;
+            for (int i = 0; i < groups.Length; i++) {
+                editors.ColumnDefinitions[i].Width = new GridLength(stacked && i != 0 ? 0 : 1, GridUnitType.Star);
+                Grid.SetColumn(groups[i], stacked ? 0 : i);
+                Grid.SetRow(groups[i], stacked ? i : 0);
+                groups[i].Margin = new Thickness(stacked || i == 0 ? 0 : 7, 0, stacked || i == 2 ? 0 : 7, 0);
+            }
+        };
         lists.Children.Add(editors);
         var domains = Field(groups[0], "Домены для обхода", saved.Domains, true);
         var excluded = Field(groups[1], "Домены-исключения", saved.ExcludedDomains, true);
         var addresses = Field(groups[2], "Исключения IP и CIDR", saved.ExcludedAddresses, true);
 
-        save.Click += (sender, args) => {
-            var profile = new FlowsealPreferences {
-                Domains = domains.Text, ExcludedDomains = excluded.Text, ExcludedAddresses = addresses.Text,
-                GameMode = mode, Tcp = tcp.Text, Udp = udp.Text
-            };
+        Func<FlowsealPreferences> draft = () => new FlowsealPreferences {
+            Domains = domains.Text, ExcludedDomains = excluded.Text, ExcludedAddresses = addresses.Text,
+            GameMode = mode, Tcp = tcp.Text, Udp = udp.Text
+        };
+        reload.Click += delegate {
             try {
-                profile.Save(core.Home, folder);
+                var current = FlowsealPreferences.Open(core.Home, folder);
+                var merged = draft().Reload(saved, current);
+                domains.Text = merged.Domains;
+                excluded.Text = merged.ExcludedDomains;
+                addresses.Text = merged.ExcludedAddresses;
+                tcp.Text = merged.Tcp;
+                udp.Text = merged.Udp;
+                modes[Array.IndexOf(Modes, merged.GameMode)].IsChecked = true;
+                saved = current;
+                reload.Visibility = Visibility.Collapsed;
+                outcome.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
+                outcome.Text = "Спорные поля загружены с диска. Остальные правки сохранены в форме. Проверьте значения перед сохранением.";
+            } catch (Exception error) { outcome.Text = error.Message; }
+        };
+        save.Click += (sender, args) => {
+            try {
+                draft().Save(core.Home, folder, saved);
                 core.Log("Сохранены пользовательские списки и игровой фильтр Flowseal.");
                 dialog.DialogResult = true;
             } catch (Exception error) {
                 outcome.SetResourceReference(TextBlock.ForegroundProperty, "Warn");
-                outcome.Text = error.GetBaseException().Message;
+                outcome.Text = error.Message;
+                if (error is FlowsealPreferences.Conflict) {
+                    reload.Visibility = Visibility.Visible;
+                    outcome.Text += " При перечитывании спорные поля будут заменены значениями с диска.";
+                }
             }
         };
         return dialog;
@@ -132,7 +171,7 @@ internal static class FlowsealPreferencesView {
 
     static TextBlock Heading(Panel parent, string title, double size) {
         var label = new TextBlock {
-            Text = title, FontSize = size, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 4)
+            Text = title, TextWrapping = TextWrapping.Wrap, FontSize = size, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 4)
         };
         label.SetResourceReference(TextBlock.ForegroundProperty, "Ink");
         parent.Children.Add(label);

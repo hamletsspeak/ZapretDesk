@@ -154,6 +154,9 @@
   </Trigger></Style.Triggers>
 </Style><Style x:Key="DnsAdapterCombo" TargetType="ComboBox">
   <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+  <Setter Property="ItemTemplate">
+    <Setter.Value><DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap" Padding="0,4"/></DataTemplate></Setter.Value>
+  </Setter>
   <Setter Property="ItemContainerStyle">
     <Setter.Value>
       <Style TargetType="ComboBoxItem">
@@ -200,7 +203,7 @@
           </Grid>
           <Popup Name="PART_Popup" Placement="Bottom" IsOpen="{TemplateBinding IsDropDownOpen}" AllowsTransparency="True"
             PopupAnimation="Fade" Focusable="False">
-            <Border MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}" Margin="0,3,0,1"
+            <Border Width="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}" Margin="0,3,0,1"
               BorderThickness="1" BorderBrush="{DynamicResource Edge}" CornerRadius="3" Background="{DynamicResource Surface}" Padding="4">
               <ScrollViewer MaxHeight="240" VerticalScrollBarVisibility="Auto"><ItemsPresenter/></ScrollViewer>
             </Border>
@@ -234,12 +237,21 @@
 <TextBlock Name="Kicker" FontSize="19" FontWeight="Bold" Text="СЕТЕВОЙ ДВИЖОК"/>
 <TextBlock Name="State" LineStackingStrategy="BlockLineHeight" Focusable="True" KeyboardNavigation.IsTabStop="False" TextWrapping="Wrap" FontWeight="Bold" FontSize="66" Text="Проверяем WinWS…"/>
 <TextBlock Name="Meta" TextWrapping="Wrap" FontSize="20" FontWeight="SemiBold" Text="Стратегия —   ·   В работе —"/>
-<WrapPanel Margin="0,14,0,0"><TextBlock Name="ServiceReading" Text="Служба Windows · проверяем…" FontSize="18" FontWeight="SemiBold" Margin="0,4,20,4"/><Button Name="Switch" MinWidth="260" MinHeight="36" Tag="nav4" Background="Transparent" Padding="10,2" BorderThickness="2">
+<WrapPanel Margin="0,14,0,0"><TextBlock Name="ServiceReading" TextWrapping="Wrap" Text="Служба Windows · проверяем…" FontSize="18" FontWeight="SemiBold" Margin="0,4,20,4"/><Button Name="Switch" MinWidth="260" MinHeight="36" Tag="nav4" Background="Transparent" Padding="10,2" BorderThickness="2">
 <StackPanel Orientation="Horizontal"><TextBlock Name="ServiceMark" FontFamily="Segoe MDL2 Assets" FontSize="16" Margin="0,0,14,0"/><TextBlock Name="SwitchLabel" Text="Управление службой" FontSize="19" FontWeight="SemiBold"/></StackPanel>
 </Button></WrapPanel>
 <TextBlock Name="Failure" TextWrapping="Wrap" Visibility="Collapsed" Margin="0,5,0,0"/>
 </StackPanel></Grid>
-<Grid Name="Reach" Margin="4,20,0,8" MinHeight="60"><Grid.RowDefinitions><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+<DockPanel Name="Overview" Margin="4,8,0,0">
+<Button Name="AutoConnectButton" Tag="autoconnect" DockPanel.Dock="Right" HorizontalAlignment="Left" VerticalAlignment="Center" Padding="12,4" IsEnabled="False">
+<TextBlock Name="AutoConnectLabel" FontWeight="SemiBold" Text="Автоподключение"/>
+</Button>
+<StackPanel VerticalAlignment="Center" Margin="0,3,8,3">
+<TextBlock Name="NetworkBadge" Text="Проверяем сеть…" FontSize="15" TextWrapping="Wrap" Foreground="{DynamicResource Muted}"/>
+<TextBlock Name="Detail" TextWrapping="Wrap" Visibility="Collapsed"/>
+</StackPanel>
+</DockPanel>
+<Grid Name="Reach" Margin="4,8,0,4" MinHeight="60"><Grid.RowDefinitions><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
 <StackPanel Name="SummaryBox" VerticalAlignment="Center"><TextBlock Name="ReachTitle" LineHeight="34" LineStackingStrategy="BlockLineHeight" Text="Доступность сайтов" FontSize="28" FontWeight="Bold" TextWrapping="Wrap"/>
 <TextBlock Name="CheckSummary" FontWeight="Medium" TextWrapping="Wrap" Foreground="{DynamicResource Muted}" FontSize="18" Text="Сайты ещё не проверялись"/></StackPanel>
 <Button Tag="check" Name="CheckButton" Height="42" Width="214" HorizontalAlignment="Right" VerticalAlignment="Center" Background="#BFE785" BorderBrush="Transparent" Padding="3">
@@ -254,7 +266,6 @@
 <WrapPanel Name="Secondary" VerticalAlignment="Center" HorizontalAlignment="Right"/>
 </Grid>
 <TextBlock Name="Subtitle" TextWrapping="Wrap" Foreground="{DynamicResource Muted}" Margin="0,3,0,14"/>
-<StackPanel Name="Overview" Visibility="Collapsed"><TextBlock Name="NetworkBadge" Text="Проверяем сеть…" FontSize="16"/><TextBlock Name="Detail" TextWrapping="Wrap"/><Button Name="AutoConnectButton" Tag="autoconnect" HorizontalAlignment="Left" Margin="0,8,0,14"><TextBlock Name="AutoConnectLabel" Text="Автоподключение"/></Button></StackPanel>
 <StackPanel Name="Page"/>
 </StackPanel></Border>
 </StackPanel></ScrollViewer></DockPanel></Window>

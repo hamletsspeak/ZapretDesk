@@ -54,7 +54,7 @@ partial class Program {
             nextRecovery=DateTime.UtcNow.AddMinutes(10);
             managedMessage=lost?"Движок завершился. Перепроверяем профили…":"Доступность ухудшилась. Перепроверяем профили…";
             core.Log(managedMessage);
-            Set("Detail",managedMessage);
+            ShowConnectionDetail(managedMessage);
             await TestStrategies(CatalogProfiles(),true,true);
         } catch(Exception error){core.Log("[Ошибка] Автовосстановление: "+error.GetBaseException().Message);}
         finally {probingConnection=false;}

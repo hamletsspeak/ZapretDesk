@@ -13,7 +13,7 @@ partial class Program {
             trialStatus="Проверяем после запуска: "+Path.GetFileNameWithoutExtension(candidate.File);
             NotifyTrial();
             ManagedStrategy engine=null;
-            bool keep=false;
+            Exception failure=null;
             try {
                 engine=await StartManaged(folder,candidate.File,cancel);
                 var actual=await StrategyTrials.Survey(candidate.File,core.Sites,cancel);
@@ -21,14 +21,14 @@ partial class Program {
                 bool preserved=Enumerable.Range(0,candidate.Sites).All(index=>
                     candidate.SuccessfulBySite[index]!=candidate.Attempts||actual.SuccessfulBySite[index]==actual.Attempts);
                 if(engine.IsRunning && preserved && StrategyQuality.Improves(evaluation.Baseline,actual)) {
-                    keep=true;
                     return Tuple.Create(engine,StrategyQuality.Combine(candidate,actual));
                 }
                 core.Log("При запуске результат "+candidate.File+" не подтвердился.");
             } catch(InvalidDataException error) {
                 core.Log("[Ошибка] "+candidate.File+" · "+error.Message);
-            } finally {if(!keep && engine!=null)engine.Dispose();}
-            await Task.Delay(650,cancel);
+            } catch(Exception error) {failure=error;}
+            if(engine!=null)using(engine)await engine.StopAndWait();
+            if(failure!=null)System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
         }
         return null;
     }

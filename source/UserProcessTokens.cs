@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
@@ -8,17 +9,29 @@ using Microsoft.Win32.SafeHandles;
 
 sealed partial class TrialJob {
     const uint SuspendedNoWindow=0x08000004;
+    const uint CreateUnicodeEnvironment=0x00000400;
     const uint TokenDuplicate=0x0002, TokenQuery=0x0008, PrimaryTokenAccess=0x000B;
     const int TokenLinkedToken=19, TokenIntegrityLevel=25;
     const int MediumIntegrity=8192;
 
-    static ProcessInfo StartSuspended(string executable,StringBuilder commandLine,string directory,bool limitedUser,
+    static ProcessInfo StartSuspended(string executable,StringBuilder commandLine,string directory,bool limitedUser,bool engine,
         ref StartupInfo startup,out string mode) {
         ProcessInfo result;
         mode=!limitedUser && StrategyTrials.IsElevated()?"Текущий сеанс Windows (администратор)":"Текущий пользователь";
         if(!limitedUser||!StrategyTrials.IsElevated()) {
-            if(!CreateProcess(executable,commandLine,IntPtr.Zero,IntPtr.Zero,false,SuspendedNoWindow,
-                IntPtr.Zero,directory,ref startup,out result))throw new Win32Exception();
+            IntPtr environment = IntPtr.Zero;
+            try {
+                uint flags = SuspendedNoWindow;
+                if (engine) {
+                    string system = Environment.SystemDirectory;
+                    string windows = Path.GetDirectoryName(system);
+                    environment = Marshal.StringToHGlobalUni("PATH=" + system + "\0SystemRoot=" + windows +
+                        "\0WINDIR=" + windows + "\0");
+                    flags |= CreateUnicodeEnvironment;
+                }
+                if(!CreateProcess(executable,commandLine,IntPtr.Zero,IntPtr.Zero,false,flags,
+                    environment,directory,ref startup,out result))throw new Win32Exception();
+            } finally { if (environment != IntPtr.Zero) Marshal.FreeHGlobal(environment); }
             return result;
         }
 
@@ -109,10 +122,10 @@ sealed partial class TrialJob {
             IntPtr environment;
             if(!CreateEnvironmentBlock(out environment,primary,false))environment=IntPtr.Zero;
             try {
-                if(CreateProcessAsUserW(primary,executable,new StringBuilder(args),IntPtr.Zero,IntPtr.Zero,false,SuspendedNoWindow|0x400,
+                if(CreateProcessAsUserW(primary,executable,new StringBuilder(args),IntPtr.Zero,IntPtr.Zero,false,SuspendedNoWindow|CreateUnicodeEnvironment,
                     environment,directory,ref startup,out result))return true;
                 int first=Marshal.GetLastWin32Error();
-                if(CreateProcessWithTokenW(primary,0,executable,new StringBuilder(args),SuspendedNoWindow|0x400,environment,
+                if(CreateProcessWithTokenW(primary,0,executable,new StringBuilder(args),SuspendedNoWindow|CreateUnicodeEnvironment,environment,
                     directory,ref startup,out result))return true;
                 errors.Add(method+": "+first+"/"+Marshal.GetLastWin32Error());
             } finally {if(environment!=IntPtr.Zero)DestroyEnvironmentBlock(environment);}

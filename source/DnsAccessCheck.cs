@@ -28,21 +28,6 @@ sealed class DnsAccessCheck {
         return Services.Select((site,index)=>new DnsAccessResult(site.Name,answers.Result[index],requests.Result[index].Item3)).ToArray();
     }
 
-    internal static async Task<bool[]> SystemResolution(CancellationToken cancel) {
-        // A neutral control keeps the rollback decision independent of service-side HTTP access.
-        var targets=new[]{"example.com"}.Concat(Services.Select(site=>site.Host));
-        var results=await Task.WhenAll(targets.Select(host=>Resolve(host,cancel))).ConfigureAwait(false);
-        return results.Select(value=>value==Resolved).ToArray();
-    }
-
-    internal static string Regression(bool[] before,bool[] after) {
-        if(after==null||after.Length!=Services.Length+1)return "Неполный результат проверки DNS.";
-        if(!after[0])return "Системный DNS не разрешает контрольный домен.";
-        for(int i=1;i<after.Length;i++)
-            if(before[i]&&!after[i])return "После смены DNS перестал разрешаться "+Services[i-1].Name+".";
-        return null;
-    }
-
     const string Resolved="Имя разрешено";
 
     static async Task<string> Resolve(string host,CancellationToken cancel) {

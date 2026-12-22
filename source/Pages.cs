@@ -38,23 +38,14 @@ partial class Program {
         return text;
     }
 
-    Grid Columns(Panel parent, params double[] weights) {
-        var grid = new Grid();
-        foreach (double width in weights)
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(width, GridUnitType.Star) });
-        parent.Children.Add(grid);
-        return grid;
-    }
-
-    StackPanel Card(Panel parent, string title, string glyph, int column = 0) {
+    StackPanel Card(Panel parent, string title, string glyph) {
         var body = new StackPanel();
         var border = new Border {
             Child = body, Style = (Style)w.Resources["Card"], Padding = new Thickness(20, 17, 20, 18),
-            Margin = new Thickness(column > 0 ? 8 : 0, 0, parent is Grid && column < ((Grid)parent).ColumnDefinitions.Count-1 ? 8 : 0, 14)
+            Margin = new Thickness(0, 0, 0, 14)
         };
-        Grid.SetColumn(border, column);
         parent.Children.Add(border);
-        var head = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 13) };
+        var head = new DockPanel { Margin = new Thickness(0, 0, 0, 13) };
         var icon = Caption(glyph, 18, true);
         icon.FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets");
         icon.HorizontalAlignment = HorizontalAlignment.Center;
@@ -102,6 +93,7 @@ partial class Program {
             HorizontalAlignment = HorizontalAlignment.Left, VerticalContentAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0,0,8,7)
         };
+        parent.SizeChanged+=delegate{input.Width=Math.Min(width,Math.Max(0,parent.ActualWidth-8));};
         AutomationProperties.SetLabeledBy(input,caption);
         parent.Children.Add(input);
         return input;
@@ -180,6 +172,7 @@ partial class Program {
         }
         var opt=core.Settings;
         Btn(Setting("Сворачивание",opt.Tray?"Скрывать в системный трей":"Оставлять на панели задач"),opt.Tray?"Оставлять на панели":"Скрывать в трей",false,"tray");
+        Note(Panel,"Крестик скрывает окно в системный трей. Для полного выхода используйте меню значка Zapret Desk.");
         const string key=@"Software\Microsoft\Windows\CurrentVersion\Run";
         bool enabled=Registry.GetValue(@"HKEY_CURRENT_USER\"+key,"ZapretDesk",null)!=null;
         var auto=Setting("Автозапуск приложения",enabled?"При входе в Windows":"Вручную");
@@ -227,19 +220,24 @@ partial class Program {
         var desk=Setting("Zapret Desk","Установлено   "+AppVersion);
         Txt(desk,"Обновляется вручную",16,false,"Muted");
         var flow=Setting("Flowseal","Установлено   "+(core.Settings.Release??"—"));
-        bool ready=!checkingRelease&&!syncing&&trialCancellation==null&&!busy;
         var check=Btn(flow,checkingRelease?"Проверяем…":"Проверить обновления",true);
-        check.IsEnabled=ready;check.Click+=async delegate{await CheckRelease();};
+        check.Click+=async delegate{await CheckRelease();};
         Btn(flow,"GitHub ↗",false,"releases");
         var details=new StackPanel();var frame=new Border{Child=details,Padding=new Thickness(20,16,20,12),Margin=new Thickness(0,16,0,0),BorderThickness=new Thickness(3,0,0,0)};
         frame.SetResourceReference(Border.BackgroundProperty,"Surface");frame.SetResourceReference(Border.BorderBrushProperty,"Link");Panel.Children.Add(frame);
         Txt(details,"Flowseal   /   "+syncStatus,17,true);
         if(available==null&&!checkingRelease&&!syncing)Txt(details,"Проверка покажет версию и описание выпуска. Установку нужно подтвердить отдельно.",16,false,"Muted").Margin=new Thickness(0,8,0,0);
         var commands=Flow(details);commands.Margin=new Thickness(0,14,0,12);
+        Button install=null;
         if(available!=null&&available!=core.Settings.Release){
-            var target=available;var install=Btn(commands,"Установить "+target,true);install.IsEnabled=ready;
+            var target=available;install=Btn(commands,"Установить "+target,true);
             install.Click+=async delegate{await SyncFlowseal(target);};
         }
+        refreshKit=delegate{
+            check.IsEnabled=!checkingRelease&&!syncing&&trialCancellation==null&&!busy;
+            if(install!=null)install.IsEnabled=check.IsEnabled;
+        };
+        refreshKit();
         var notes=Txt(details,releaseNotes??"",16);notes.Visibility=showRelease?Visibility.Visible:Visibility.Collapsed;
         if(releaseNotes!=null){
             var toggle=Btn(commands,showRelease?"Скрыть описание":"Что нового в Flowseal "+available+"?");

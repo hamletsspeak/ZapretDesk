@@ -8,11 +8,24 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 
+sealed class TelegramListenerState {
+    int misses;
+    internal bool Available {get{return misses==0;}}
+    internal bool Lost {get{return misses==2;}}
+
+    internal bool Record(bool owned) {
+        int previous=misses;
+        misses=owned?0:Math.Min(2,misses+1);
+        return misses!=previous;
+    }
+}
+
 sealed class TelegramProxyRuntime : IDisposable {
     readonly TrialJob job;
     FileStream verifiedFile;
     internal readonly TelegramProxyBinary Binary;
     internal readonly TelegramProxyOptions Settings;
+    internal readonly TelegramListenerState Listener=new TelegramListenerState();
     internal string SecurityMode {get{return job.SecurityMode;}}
 
     TelegramProxyRuntime(TrialJob job,TelegramProxyBinary binary,TelegramProxyOptions options) {

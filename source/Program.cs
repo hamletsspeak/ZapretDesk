@@ -19,11 +19,18 @@ partial class Program {
     Forms.NotifyIcon tray;
     DispatcherTimer poll;
     int page;
-    bool checking,busy,closeAfterTrial;
+    bool checking,busy,closeAfterTrial,exitRequested,endingSession;
     string[] titles={"Подключение","Стратегии","Диагностика","Сетевые инструменты","Служба Windows","Приложение","Обновления","Журнал событий","Telegram","Сеть и DNS"};
     const string ActivationEvent=@"Local\ZapretDesk.ShowWindow";
     [STAThread] public static void Main(string[] args){
         try {
+#if NET10_0_OR_GREATER
+            Forms.Application.SetHighDpiMode(Forms.HighDpiMode.PerMonitorV2);
+#endif
+            if(args.Length==2&&args[0]=="--deploy-service"){
+                Environment.ExitCode=RunServiceDeployment(args[1]);
+                return;
+            }
             string resume=ReadResume(args);
             using(var activate=OpenInstance(resume)) {
                 if(activate==null)return;
@@ -51,11 +58,11 @@ partial class Program {
         throw new InvalidOperationException("Не удалось продолжить операцию. Закройте прежнее окно Zapret Desk и повторите.");
     }
 
-    void Run(Application app,string resume){
-                using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("Dashboard.xaml")){
+    void LoadWindow(){
+        using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("Dashboard.xaml")){
 #if NET10_0_OR_GREATER
             using(var reader=new StreamReader(stream)){
-                string markup=reader.ReadToEnd().Replace("<Window xmlns=", "<ui:FluentWindow xmlns:ui=\"http://schemas.lepo.co/wpfui/2022/xaml\" xmlns=").Replace("</Window>", "</ui:FluentWindow>");
+                string markup=reader.ReadToEnd().Replace("<Window xmlns=", "<ui:FluentWindow xmlns:ui=\"clr-namespace:Wpf.Ui.Controls;assembly=Wpf.Ui\" xmlns=").Replace("</Window>", "</ui:FluentWindow>");
                 w=(Window)XamlReader.Parse(markup);
             }
             w.DataContext=new ShellModel();
@@ -65,6 +72,9 @@ partial class Program {
 #endif
         }
         LoadIcons();
+    }
+    void Run(Application app,string resume){
+        LoadWindow();
         w.AddHandler(Button.ClickEvent,new RoutedEventHandler(Click));
         using (var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("ZapretDesk.ico"))
         using (var icon=new System.Drawing.Icon(stream, 32, 32)) {
@@ -78,10 +88,14 @@ partial class Program {
             try{await AutoConnect();}catch(Exception error){DisplayAutomationError(error);}
         });
         menu.Items.Add("Прокси Telegram",null,(s,e)=>{Restore();Navigate(8);});
-        menu.Items.Add("Выход",null,(s,e)=>w.Close());
+        menu.Items.Add("Выход из Zapret Desk",null,(s,e)=>ExitDesk());
         tray.ContextMenuStrip=menu; tray.DoubleClick+=(s,e)=>Restore();
-        w.StateChanged+=(s,e)=>{if(w.WindowState==WindowState.Minimized && core.Settings.Tray){tray.Visible=true;w.Hide();}};
+        app.SessionEnding+=(s,e)=>endingSession=true;
+        w.StateChanged+=(s,e)=>{if(w.WindowState==WindowState.Minimized && core.Settings.Tray)HideToTray();};
         w.Closing+=(s,e)=>{
+            if(endingSession)return;
+            if(!exitRequested){e.Cancel=true;HideToTray();return;}
+            exitRequested=false;
             if(trialCancellation!=null){e.Cancel=true;closeAfterTrial=true;trialCancellation.Cancel();}
             else if(busy)e.Cancel=true;
         };
@@ -93,17 +107,20 @@ partial class Program {
         Theme(); core.Log("Zapret Desk открыт"); Navigate(0);ReadNetworkStatus();
         poll=new DispatcherTimer {Interval=TimeSpan.FromSeconds(4)};
         poll.Tick+=(s,e)=>{if(refreshKit!=null&&page!=3)refreshKit();if(core.Settings.SystemTheme && SystemLight()!=core.Settings.Light)Theme();Refresh();ReadNetworkStatus();MaintainConnection();WatchTelegram();};poll.Start();
-        w.Loaded+=async (sender,args)=>{await WarmTelegram();};
-        w.Loaded+=async (sender,args)=>{
-            if(resume!=null) {
-                if(!resume.StartsWith("dns-",StringComparison.Ordinal) && CatalogProfiles().Length==0)await SyncFlowseal();
-                await ResumeAction(resume);
-            } else if(core.Settings.ConnectOnLaunch) {
-                try{await AutoConnect();}catch(Exception error){DisplayAutomationError(error);}
-                if(!busy && trialCancellation==null)await SyncFlowseal();
-            } else await SyncFlowseal();
+        RoutedEventHandler startup=null;
+        startup=async (sender,args)=>{
+            w.Loaded-=startup;
+            await Task.WhenAll(WarmTelegram(),StartConnectionUi(resume));
         };
+        w.Loaded+=startup;
         app.Run(w);
+    }
+    async Task StartConnectionUi(string resume){
+        if(resume!=null) {await ResumeAction(resume);return;}
+        if(core.Settings.ConnectOnLaunch) {
+            try{await AutoConnect();}catch(Exception error){DisplayAutomationError(error);}
+        }
+        if(w.IsLoaded&&!busy&&trialCancellation==null)await SyncFlowseal();
     }
     void LoadIcons(){
         using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("ZapretDesk.ico")){
@@ -111,7 +128,9 @@ partial class Program {
         }
         SetupRetro();
     }
-    void Restore(){w.Show();w.WindowState=WindowState.Normal;w.Activate();tray.Visible=false;}
+    void HideToTray(){tray.Visible=true;w.Hide();}
+    void ExitDesk(){exitRequested=true;w.Close();}
+    void Restore(){w.Show();if(w.WindowState==WindowState.Minimized)w.WindowState=WindowState.Normal;w.Activate();tray.Visible=false;}
     T Find<T>(string name) where T:class{return (T)w.FindName(name);}
     void Set(string name,string value){Find<TextBlock>(name).Text=value;}
     static SolidColorBrush Brush(string hex){return (SolidColorBrush)new BrushConverter().ConvertFromString(hex);}
@@ -122,60 +141,54 @@ partial class Program {
         string[] light={"#F2F5FA","#E9EFF6","#F2F5FA","#FFFFFF","#EAF0F7","#D1E5FF","#122238","#475D76","#D4DFEC","#1268D5","#126742","#D9F4E7","#9B351B","#FFECE6","#105EBB","#DBE9FA"};
         for(int i=0;i<keys.Length;i++) w.Resources[keys[i]]=Brush(core.Settings.Light?light[i]:dark[i]);
         w.Resources["InputEdge"]=Brush(core.Settings.Light?"#748497":"#667560");
+        w.Resources["Caution"]=Brush(core.Settings.Light?"#865400":"#F4BE65");
         PaintTheme();
     }
     string Status() {
-        var state=core.ServiceState();
-        switch(state) {
-            case "Running":return "Активна";
-            case "Stopped":return "Остановлена";
-            case "StartPending":return "Запускается";
-            case "StopPending":return "Останавливается";
-            case "Paused":return "Приостановлена";
-            case "PausePending":return "Приостановка";
-            case "ContinuePending":return "Возобновляется";
-            default:return state;
-        }
+        return ServiceAutomation.Inspect(core.Settings.Service).StatusText;
     }
 
+    ConnectionSnapshot connectionState;
+    Action<ConnectionSnapshot> serviceSnapshotChanged;
     bool refreshing,refreshRequested,engineFailed;
     async void Refresh() {
         if(refreshing){refreshRequested=true;return;}
         refreshing=true;
         try {
+            string serviceName=core.Settings.Service;
+            var managed=runningStrategy;
             var snapshot=await Task.Run(()=>{
-                var process=core.Engine();
-                string state;
-                try{state=Status();}catch{state="Недоступна";}
+                var connection=ConnectionSnapshot.Read(serviceName,managed);
                 string[] detected;
                 try{detected=StrategyTrials.Detect();}catch{detected=observedBypass;}
-                return Tuple.Create(process,state,detected);
+                return Tuple.Create(connection,detected);
             });
-            if(!snapshot.Item3.SequenceEqual(observedBypass) && trialCancellation==null){
-                observedBypass=snapshot.Item3;
+            if(managed!=runningStrategy || serviceName!=core.Settings.Service){refreshRequested=true;return;}
+            if(!snapshot.Item2.SequenceEqual(observedBypass) && trialCancellation==null){
+                observedBypass=snapshot.Item2;
                 if(observedBypass.Length>0)core.Log("Обнаружены процессы обхода: "+string.Join(", ",observedBypass));
             }
-            var engine=snapshot.Item1;
-            string service=snapshot.Item2;
-            if(engine.Item1)engineFailed=false;
-            else if(!busy&&trialCancellation==null&&runningStrategy!=null&&!runningStrategy.IsRunning)engineFailed=true;
-            if(trialCancellation==null && runningStrategy!=null && !engine.Item1 && watchReference==null){
-                runningStrategy.Dispose();
-                runningStrategy=null;
-                core.Log("[Ошибка] WinWS завершился.");
+            var state=connectionState=snapshot.Item1;
+            if(state.EngineRunning)engineFailed=false;
+            if(!busy&&trialCancellation==null&&runningStrategy!=null&&!state.HasManaged&&!runningStrategy.IsRunning){
+                engineFailed=true;
+                if(watchReference==null){
+                    runningStrategy.Dispose();
+                    runningStrategy=null;
+                    core.Log("[Ошибка] WinWS завершился.");
+                }
             }
-            bool local=runningStrategy!=null && engine.Item1;
-            PaintEngine(engine.Item1,service,local?runningStrategy.File:core.Settings.Strategy,engine.Item2);
-            if(engineFailed&&!engine.Item1){
+            PaintEngine(state);
+            if(serviceSnapshotChanged!=null)serviceSnapshotChanged(state);
+            if(engineFailed&&!state.EngineRunning){
                 Set("State","Ошибка WinWS");
                 Set("Meta","Запущенный профиль неожиданно завершился.");
             }
-            Set("Detail",managedMessage??"");
-            Find<Button>("AutoConnectButton").IsEnabled=!busy&&trialCancellation==null;
-            Set("AutoConnectLabel",local?"Остановить профиль":snapshot.Item3.Length>0?"Проверить активный обход":"Автоподключение");
+            ShowConnectionDetail(managedMessage);
         } catch(Exception ex) {
-            PaintEngine(false,"",null,"—");
-            Set("State","Статус неизвестен");
+            connectionState=null;
+            PaintEngine(null);
+            if(serviceSnapshotChanged!=null)serviceSnapshotChanged(null);
             Find<TextBlock>("State").ToolTip=ex.GetBaseException().Message;
         } finally {
             refreshing=false;
@@ -188,6 +201,7 @@ partial class Program {
         if(index!=page){Find<ScrollViewer>("ContentScroll").ScrollToTop();Find<ScrollViewer>("ContentScroll").ScrollToLeftEnd();}
         page=index;
         refreshKit=null;refreshTrialPanel=null;
+        serviceSnapshotChanged=null;
         refreshTelegramPage=null;
         refreshDnsPage=null;
         Navigation(index);
@@ -202,7 +216,7 @@ partial class Program {
         (index==0?(UIElement)Find<StackPanel>("Dashboard"):sub).BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(.55,1,TimeSpan.FromMilliseconds(150)));
         Panel.Children.Clear();
         BuildPage(index);
-        if(index==0)Refresh();
+        if(index==0||index==4)Refresh();
     }
     void Open(string target){Process.Start(new ProcessStartInfo(target){UseShellExecute=true});}
     async void Click(object sender,RoutedEventArgs args){
@@ -226,11 +240,10 @@ partial class Program {
                 UpdateOptions(()=>core.Settings.Service=name,()=>Navigate(page));
                 break;
             case "profile":await LaunchManaged();break;
-            case "autoconnect":await AutoConnect();break;
-            case "toggle":
-                if(runningStrategy!=null || await Task.Run(()=>core.ServiceState())=="Недоступна")await AutoConnect();
-                else await ManageService(cmd,b);
+            case "autoconnect":
+                try{await AutoConnect();}catch(Exception error){DisplayAutomationError(error);}
                 break;
+            case "toggle":await ManageService(cmd,b);break;
             case "stop":case "start":case "restart":await ManageService(cmd,b);break;
             case "service-auto":case "service-manual":await ChangeServiceStartup(cmd=="service-auto");break;
             case "flowseal-preferences":
@@ -248,35 +261,71 @@ partial class Program {
         }catch(Exception ex){string m=ex.GetBaseException().Message;core.Log("[Ошибка] "+m);MessageBox.Show(w,m,"Zapret Desk",MessageBoxButton.OK,MessageBoxImage.Information);}
     }
 
-    async Task ManageService(string command,Button sender) {
+    async Task ManageService(string command,Button sender,string expected=null) {
         if(busy||trialCancellation!=null)return;
         ShowFailure(null);
-        if(!EnsureAdministrator(command))return;
         busy=true;
         sender.IsEnabled=false;
         Find<Button>("Switch").IsEnabled=false;
-        servicePending=command=="restart"?"Перезапускаем…":command=="stop"?"Останавливаем…":"Запускаем…";
-        Set("SwitchLabel",servicePending);ShowFailure(null);
+        string serviceName=core.Settings.Service;
+        var previous=runningStrategy;
+        bool restoreProfile=false;
+        var oldReference=watchReference;
         try {
-            string current=await Task.Run(()=>core.ServiceState());
-            if(current=="Недоступна"){
-                if(command=="toggle"){Navigate(1);return;}
-                throw new InvalidOperationException("Проверьте имя службы Windows. Стратегии, запущенные вручную, останавливаются в своём окне.");
+            string message=null;
+            try {
+                var before=await Task.Run(()=>ConnectionSnapshot.Read(serviceName,previous));
+                var current=before.Service;
+                if(current.Kind!=ServiceKind.Verified)
+                    throw new InvalidOperationException(current.Kind==ServiceKind.External?
+                        "Для управления внешней службой подтвердите её в настройках.":current.Error??current.StatusText);
+                var action=command=="toggle"?(current.CanStop?"stop":"start"):command;
+                var target=ServiceAutomation.Target(serviceName,current.Command,expected);
+                // Elevation closes this window. Release its close guard during the synchronous handoff.
+                busy=false;
+                try { if(!EnsureAdministrator("service:"+action+":"+target))return; } finally {busy=true;}
+                if(action!="stop"&&before.HasExternal)
+                    throw new InvalidOperationException("Обнаружен внешний процесс WinWS. Остановите его в приложении, где он запущен.");
+                if(!current.CanChangeStartup || (action!="stop"&&current.Disabled))
+                    throw new InvalidOperationException("Текущее состояние или тип запуска службы не позволяет выполнить команду.");
+                if(action!="stop"&&before.HasManaged){
+                    if(MessageBox.Show(w,"Остановить работающий профиль Zapret Desk и запустить службу "+serviceName+"?",
+                        "Переключиться на службу",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
+                    if(!previous.IsRunning)throw new InvalidOperationException("Процесс профиля изменился. Повторите команду.");
+                    runningStrategy=null;
+                    Watch(null);
+                    restoreProfile=true;
+                    await previous.StopAndWait();
+                }
+                servicePending=action=="restart"?"Перезапускаем…":action=="stop"?"Останавливаем…":"Запускаем…";
+                Set("SwitchLabel",servicePending);
+                await ServiceAutomation.Control(serviceName,action,target);
+                restoreProfile=false;
+                var after=await Task.Run(()=>ConnectionSnapshot.Read(serviceName,runningStrategy));
+                core.Log("Служба: "+after.Service.StatusText);
+                connectionState=after;
+                PaintEngine(after);
+                if(serviceSnapshotChanged!=null)serviceSnapshotChanged(after);
+            } catch(Exception error){message=error.GetBaseException().Message;}
+            if(message!=null){
+                if(restoreProfile){
+                    await RestoreManaged(previous,oldReference);
+                    message+=runningStrategy==null?" Восстановить предыдущий профиль не удалось.":" Предыдущий профиль восстановлен.";
+                }
+                ShowFailure(message);
+                if(page==4)serviceError=message;
             }
-            if(current.EndsWith("Pending",StringComparison.Ordinal))throw new InvalidOperationException("Служба меняет состояние. Дождитесь завершения операции.");
-            if(current=="Нет доступа")throw new InvalidOperationException("Windows ограничила доступ к службе.");
-            var action=command=="toggle"?(current=="Running"?"stop":"start"):command;
-            await core.ServiceAction(action);
-            var status=await Task.Run(()=>Status());
-            core.Log("Служба: "+status);
-        } catch(Exception error){ ShowFailure(error.GetBaseException().Message); if(page==4)serviceError=error.GetBaseException().Message;else if(page!=0)throw; }
+        }
         finally {
+            if(previous!=null && previous!=runningStrategy)previous.Dispose();
             servicePending=null;
             busy=false;
-            if(sender!=Find<Button>("Switch"))sender.IsEnabled=true;
-            Find<Button>("Switch").IsEnabled=false;
-            if(page==4)Navigate(4);
-            Refresh();
+            if(w.IsLoaded){
+                if(sender!=Find<Button>("Switch"))sender.IsEnabled=true;
+                Find<Button>("Switch").IsEnabled=false;
+                if(page==4)Navigate(4);
+                Refresh();
+            }
         }
     }
 

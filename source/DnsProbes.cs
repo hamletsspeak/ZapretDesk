@@ -6,20 +6,24 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
 sealed class PublicDnsProvider {
-    internal readonly string Id, Name, Endpoint;
+    internal readonly string Id, Name, Endpoint, TlsHost;
     internal readonly string[] IPv4, IPv6;
 
-    internal PublicDnsProvider(string id, string name, string endpoint, string[] ipv4, string[] ipv6) {
+    internal PublicDnsProvider(string id, string name, string endpoint, string tlsHost, string[] ipv4, string[] ipv6) {
         Id=id;
         Name=name;
         Endpoint=endpoint;
+        TlsHost=tlsHost;
         IPv4=ipv4;
         IPv6=ipv6;
     }
@@ -29,11 +33,12 @@ sealed class DnsProbeResult {
     internal readonly PublicDnsProvider Provider;
     internal readonly int Resolved, Total, UdpResolved, SecondaryResolved;
     internal readonly long MedianMilliseconds, UdpMedianMilliseconds;
+    internal readonly bool RouteUnavailable;
     internal readonly string[] Details;
     internal bool UdpAvailable {get{return UdpResolved>0;}}
 
     internal DnsProbeResult(PublicDnsProvider provider, int resolved, int total, long medianMilliseconds,
-        int udpResolved, int secondaryResolved, long udpMedianMilliseconds, string[] details) {
+        int udpResolved, int secondaryResolved, long udpMedianMilliseconds, string[] details, bool routeUnavailable) {
         Provider=provider;
         Resolved=resolved;
         Total=total;
@@ -42,34 +47,42 @@ sealed class DnsProbeResult {
         SecondaryResolved=secondaryResolved;
         UdpMedianMilliseconds=udpMedianMilliseconds;
         Details=details;
+        RouteUnavailable=routeUnavailable;
     }
 }
 
 static class DnsProbes {
+    const string NoInterface="Проверка на этом адаптере недоступна";
+#if NET10_0_OR_GREATER
+    internal const string EncryptedProtocol="DoH";
+#else
+    internal const string EncryptedProtocol="DoT";
+#endif
+
     internal static readonly PublicDnsProvider[] Providers = {
-        new PublicDnsProvider("cloudflare","Cloudflare","https://cloudflare-dns.com/dns-query",
+        new PublicDnsProvider("cloudflare","Cloudflare","https://cloudflare-dns.com/dns-query","one.one.one.one",
             new[]{"1.1.1.1","1.0.0.1"},new[]{"2606:4700:4700::1111","2606:4700:4700::1001"}),
-        new PublicDnsProvider("google","Google Public DNS","https://dns.google/dns-query",
+        new PublicDnsProvider("google","Google Public DNS","https://dns.google/dns-query","dns.google",
             new[]{"8.8.8.8","8.8.4.4"},new[]{"2001:4860:4860::8888","2001:4860:4860::8844"}),
-        new PublicDnsProvider("quad9","Quad9","https://dns.quad9.net/dns-query",
+        new PublicDnsProvider("quad9","Quad9","https://dns.quad9.net/dns-query","dns.quad9.net",
             new[]{"9.9.9.9","149.112.112.112"},new[]{"2620:fe::fe","2620:fe::9"})
     };
 
-    internal static async Task<DnsProbeResult[]> Run(CancellationToken cancel, bool ipv6Only=false) {
+    internal static DnsProbeRoutes ReadRoutes(DnsAdapterInfo adapter) {
+        return new DnsProbeRoutes(adapter, Providers.SelectMany(provider=>provider.IPv4.Concat(provider.IPv6))
+            .Select(IPAddress.Parse));
+    }
+
+    internal static async Task<DnsProbeResult[]> Run(DnsProbeRoutes routes, IEnumerable<PublicDnsProvider> providers,
+        bool ipv6, CancellationToken cancel) {
         cancel.ThrowIfCancellationRequested();
-        ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-        using(var client=new HttpClient(new HttpClientHandler{AllowAutoRedirect=false,UseCookies=false})){
-            client.Timeout=TimeSpan.FromSeconds(5);
-            client.MaxResponseContentBufferSize=65535;
-            client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/dns-message"));
-            var results=await Task.WhenAll(Providers.Select(provider=>Measure(client,provider,ipv6Only,cancel))).ConfigureAwait(false);
-            return results.OrderByDescending(result=>result.UdpResolved)
-                .ThenByDescending(result=>result.SecondaryResolved)
-                .ThenByDescending(result=>result.Resolved)
-                .ThenBy(result=>result.UdpMedianMilliseconds<0?long.MaxValue:result.UdpMedianMilliseconds)
-                .ThenBy(result=>result.MedianMilliseconds<0?long.MaxValue:result.MedianMilliseconds)
-                .ToArray();
-        }
+        var results=await Task.WhenAll(providers.Select(provider=>Measure(routes,provider,ipv6,cancel))).ConfigureAwait(false);
+        return results.OrderByDescending(result=>result.UdpResolved)
+            .ThenByDescending(result=>result.SecondaryResolved)
+            .ThenByDescending(result=>result.Resolved)
+            .ThenBy(result=>result.UdpMedianMilliseconds<0?long.MaxValue:result.UdpMedianMilliseconds)
+            .ThenBy(result=>result.MedianMilliseconds<0?long.MaxValue:result.MedianMilliseconds)
+            .ToArray();
     }
 
     sealed class Reply {
@@ -80,22 +93,25 @@ static class DnsProbes {
         internal Reply(string status,long milliseconds=-1){Status=status;Milliseconds=milliseconds;}
     }
 
-    static async Task<DnsProbeResult> Measure(HttpClient client,PublicDnsProvider provider,bool ipv6Only,CancellationToken cancel) {
+    static async Task<DnsProbeResult> Measure(DnsProbeRoutes routes,PublicDnsProvider provider,bool ipv6,CancellationToken cancel) {
         var sites=DnsAccessCheck.Services;
-        var addresses=(ipv6Only?provider.IPv6:provider.IPv4).Select(IPAddress.Parse).ToArray();
+        var addresses=(ipv6?provider.IPv6:provider.IPv4).Select(IPAddress.Parse).ToArray();
+        var firstRoute=routes.Find(addresses[0]);
+        var nextRoute=routes.Find(addresses[1]);
         // DNS transport and record family are independent. Use the same service questions for both transports.
         const int type=1;
-        var encrypted=Task.WhenAll(sites.Select(value=>Doh(client,provider,value.Host,type,cancel)));
-        var primary=Task.WhenAll(sites.Select(value=>Udp(addresses[0],value.Host,type,cancel)));
-        var secondary=Task.WhenAll(sites.Select(value=>Udp(addresses[1],value.Host,type,cancel)));
+        var encrypted=Encrypted(provider,addresses[0],firstRoute,sites,type,cancel);
+        var primary=Task.WhenAll(sites.Select(value=>Udp(firstRoute,addresses[0],value.Host,type,cancel)));
+        var secondary=Task.WhenAll(sites.Select(value=>Udp(nextRoute,addresses[1],value.Host,type,cancel)));
         await Task.WhenAll(encrypted,primary,secondary).ConfigureAwait(false);
         var http=encrypted.Result;
         var first=primary.Result;
         var next=secondary.Result;
-        var details=sites.Select((site,index)=>site.Name+" · DoH "+http[index].Status+
+        var details=sites.Select((site,index)=>site.Name+" · "+EncryptedProtocol+" "+http[index].Status+
             " · DNS "+first[index].Status+" / "+next[index].Status).ToArray();
+        bool routeUnavailable=http.Concat(first).Concat(next).Any(reply=>reply.Status==NoInterface);
         return new DnsProbeResult(provider,http.Count(result=>result.Resolved),sites.Length,Median(http),
-            first.Count(result=>result.Resolved),next.Count(result=>result.Resolved),Median(first),details);
+            first.Count(result=>result.Resolved),next.Count(result=>result.Resolved),Median(first),details,routeUnavailable);
     }
 
     static long Median(IEnumerable<Reply> responses) {
@@ -103,30 +119,113 @@ static class DnsProbes {
         return times.Length==0?-1:(times[(times.Length-1)/2]+times[times.Length/2])/2;
     }
 
+    static async Task<Reply[]> Encrypted(PublicDnsProvider provider,IPAddress server,DnsProbeRoute route,
+        DnsAccessCheck[] sites,int type,CancellationToken cancel) {
+        if(route==null)return sites.Select(_=>new Reply(NoInterface)).ToArray();
+#if NET10_0_OR_GREATER
+        using(var handler=new SocketsHttpHandler { AllowAutoRedirect=false, UseCookies=false, UseProxy=false }) {
+            handler.ConnectCallback=async (context,token)=>{
+                var socket=new Socket(server.AddressFamily,SocketType.Stream,ProtocolType.Tcp);
+                try {
+                    route.Bind(socket);
+                    await socket.ConnectAsync(new IPEndPoint(server,context.DnsEndPoint.Port),token).ConfigureAwait(false);
+                    return new NetworkStream(socket,true);
+                } catch {
+                    socket.Dispose();
+                    throw;
+                }
+            };
+            using(var client=new HttpClient(handler,false)) {
+                client.Timeout=TimeSpan.FromSeconds(5);
+                client.MaxResponseContentBufferSize=65535;
+                client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/dns-message"));
+                return await Task.WhenAll(sites.Select(value=>Doh(client,provider,value.Host,type,cancel))).ConfigureAwait(false);
+            }
+        }
+#else
+        // The Framework HTTP client does not expose a socket factory. DoT binds the underlying TCP socket directly.
+        return await Task.WhenAll(sites.Select(value=>Dot(route,provider,server,value.Host,type,cancel))).ConfigureAwait(false);
+#endif
+    }
+
+#if NET10_0_OR_GREATER
     static async Task<Reply> Doh(HttpClient client,PublicDnsProvider provider,string host,int type,CancellationToken cancel) {
         var timer=Stopwatch.StartNew();
         var payload=MakeQuestion(host,type,0);
         string query=Convert.ToBase64String(payload).TrimEnd('=').Replace('+','-').Replace('/','_');
         try {
-            using(var response=await client.GetAsync(provider.Endpoint+"?dns="+query,cancel).ConfigureAwait(false)) {
-                if(!response.IsSuccessStatusCode)return new Reply("HTTP "+(int)response.StatusCode);
-                var contentType=response.Content.Headers.ContentType;
-                if(contentType==null||!string.Equals(contentType.MediaType,"application/dns-message",StringComparison.OrdinalIgnoreCase))
-                    return new Reply("Неверный тип ответа");
-                var answer=await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
-                return new Reply(ParseAnswer(answer,host,type,0),timer.ElapsedMilliseconds);
+            using(var request=new HttpRequestMessage(HttpMethod.Get,provider.Endpoint+"?dns="+query)) {
+                request.Version=HttpVersion.Version20;
+                request.VersionPolicy=HttpVersionPolicy.RequestVersionOrLower;
+                using(var response=await client.SendAsync(request,cancel).ConfigureAwait(false)) {
+                    if(!response.IsSuccessStatusCode)return new Reply("HTTP "+(int)response.StatusCode);
+                    var contentType=response.Content.Headers.ContentType;
+                    if(contentType==null||!string.Equals(contentType.MediaType,"application/dns-message",StringComparison.OrdinalIgnoreCase))
+                        return new Reply("Неверный тип ответа");
+                    var answer=await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+                    return new Reply(ParseAnswer(answer,host,type,0),timer.ElapsedMilliseconds);
+                }
             }
         } catch(OperationCanceledException) {cancel.ThrowIfCancellationRequested();return new Reply("Тайм-аут");}
-        catch(HttpRequestException) {return new Reply("Ошибка соединения");}
+        catch(HttpRequestException error) {
+            return new Reply(error.InnerException is DnsInterfaceUnavailableException?NoInterface:"Ошибка соединения");
+        }
+    }
+#else
+    static async Task<Reply> Dot(DnsProbeRoute route,PublicDnsProvider provider,IPAddress server,string host,int type,CancellationToken cancel) {
+        var timer=Stopwatch.StartNew();
+        int id=RandomId();
+        var payload=MakeQuestion(host,type,id);
+        var frame=new byte[payload.Length+2];
+        frame[0]=(byte)(payload.Length>>8);
+        frame[1]=(byte)payload.Length;
+        Buffer.BlockCopy(payload,0,frame,2,payload.Length);
+        using(var client=new TcpClient(server.AddressFamily))
+        using(var deadline=CancellationTokenSource.CreateLinkedTokenSource(cancel)) {
+            deadline.CancelAfter(TimeSpan.FromSeconds(5));
+            using(deadline.Token.Register(client.Close)) {
+                try {
+                    route.Bind(client.Client);
+                    await client.ConnectAsync(server,853).ConfigureAwait(false);
+                    using(var stream=new SslStream(client.GetStream())) {
+                        await stream.AuthenticateAsClientAsync(provider.TlsHost,new X509CertificateCollection(),
+                            SslProtocols.Tls12,true).ConfigureAwait(false);
+                        await stream.WriteAsync(frame,0,frame.Length,deadline.Token).ConfigureAwait(false);
+                        var header=await ReadFrame(stream,2,deadline.Token).ConfigureAwait(false);
+                        var answer=await ReadFrame(stream,Word(header,0),deadline.Token).ConfigureAwait(false);
+                        return new Reply(ParseAnswer(answer,host,type,id),timer.ElapsedMilliseconds);
+                    }
+                } catch(DnsInterfaceUnavailableException) {return new Reply(NoInterface);}
+                catch(Exception error) {
+                    if(!(error is SocketException || error is IOException || error is AuthenticationException ||
+                        error is OperationCanceledException || error is ObjectDisposedException))throw;
+                    cancel.ThrowIfCancellationRequested();
+                    return new Reply(deadline.IsCancellationRequested?"Тайм-аут":"Ошибка соединения");
+                }
+            }
+        }
     }
 
-    static async Task<Reply> Udp(IPAddress server,string host,int type,CancellationToken cancel) {
+    static async Task<byte[]> ReadFrame(Stream stream,int length,CancellationToken cancel) {
+        var buffer=new byte[length];
+        for(int offset=0;offset<length;) {
+            int count=await stream.ReadAsync(buffer,offset,length-offset,cancel).ConfigureAwait(false);
+            if(count==0)throw new EndOfStreamException();
+            offset+=count;
+        }
+        return buffer;
+    }
+#endif
+
+    static async Task<Reply> Udp(DnsProbeRoute route,IPAddress server,string host,int type,CancellationToken cancel) {
         cancel.ThrowIfCancellationRequested();
+        if(route==null)return new Reply(NoInterface);
         var timer=Stopwatch.StartNew();
         int id=RandomId();
         var payload=MakeQuestion(host,type,id);
         try {
             using(var client=new UdpClient(server.AddressFamily)){
+                route.Bind(client.Client);
                 client.Connect(server,53);
                 await client.SendAsync(payload,payload.Length).ConfigureAwait(false);
                 var receive=client.ReceiveAsync();
@@ -142,7 +241,8 @@ static class DnsProbes {
                 cancel.ThrowIfCancellationRequested();
                 return new Reply(ParseAnswer(response.Buffer,host,type,id),timer.ElapsedMilliseconds);
             }
-        } catch(SocketException) {return new Reply("Ошибка соединения");}
+        } catch(DnsInterfaceUnavailableException) {return new Reply(NoInterface);}
+        catch(SocketException) {return new Reply("Ошибка соединения");}
     }
 
     static void ObserveSocketFailure(Task receive) {

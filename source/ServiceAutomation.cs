@@ -5,13 +5,14 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.ServiceProcess;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
-internal static class ServiceAutomation {
+internal static partial class ServiceAutomation {
     const uint QueryConfig = 0x0001, ChangeConfig = 0x0002, QueryStatus = 0x0004;
     const uint Start = 0x0010, Stop = 0x0020;
     const uint Automatic = 2, Manual = 3, Disabled = 4;
@@ -19,28 +20,163 @@ internal static class ServiceAutomation {
     const int ServiceDoesNotExist = 1060, ServiceAlreadyRunning = 1056;
     static readonly TimeSpan TransitionTimeout = TimeSpan.FromSeconds(25);
 
-    internal static string ReadStartup(string serviceName) {
-        using (var service = Open(serviceName, QueryConfig, optional: true)) {
-            if (service == null) return "Служба не установлена";
-            switch (Configuration(service,serviceName).Startup) {
-                case Automatic: return "Автоматически";
-                case Manual: return "Вручную";
-                case Disabled: return "Отключена";
-                default: return "Системный режим";
+    internal static WinwsServiceSnapshot Inspect(string serviceName) {
+        var result = new WinwsServiceSnapshot { Name = serviceName, Kind = ServiceKind.Unavailable };
+        try {
+            using (var service = Open(serviceName, QueryConfig | QueryStatus, optional: true)) {
+                if (service == null) {
+                    result.Kind = ServiceKind.Missing;
+                    result.StartupText = "Служба не установлена";
+                    return result;
+                }
+                var status = Status(service);
+                result.State = status.State;
+                result.Pid = status.Pid;
+                var config = Configuration(service, serviceName);
+                result.Command = config.BinaryPath;
+                result.Executable = BinaryPath(config.BinaryPath);
+                result.StartupText = config.Startup == Automatic ? "Автоматически" : config.Startup == Manual ?
+                    "Вручную" : config.Startup == Disabled ? "Отключена" : "Системный режим";
+                result.Disabled = config.Startup == Disabled;
+                if (!IsWinws(config)) {
+                    result.Kind = ServiceKind.Unsupported;
+                    return result;
+                }
+                var identity = ServiceDeployment.ReadIdentity(serviceName, config.BinaryPath);
+                result.Kind = identity == null ? ServiceKind.External : ServiceKind.Verified;
+                if (identity != null) { result.Version = identity.Item1; result.Profile = identity.Item2; }
+                else result.Profile = RegisteredFlowsealProfile(serviceName, config.BinaryPath);
             }
+        } catch (Win32Exception error) {
+            result.Kind = error.NativeErrorCode == 5 ? ServiceKind.AccessDenied : ServiceKind.Unavailable;
+            result.Error = error.Message;
+        } catch (Exception error) {
+            result.Error = error.GetBaseException().Message;
+        }
+        return result;
+    }
+
+    static string RegisteredFlowsealProfile(string name, string command) {
+        // The upstream manager records the profile basename in the service key.
+        // This is a display hint for that service and never authorizes control.
+        try {
+            using (var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + name)) {
+                if (key == null) return null;
+                string image = key.GetValue("ImagePath", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+                string profile = key.GetValue("zapret-discord-youtube", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+                return MatchRegisteredProfile(command, image, profile);
+            }
+        } catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+        catch (System.Security.SecurityException) { return null; }
+    }
+
+    internal static string MatchRegisteredProfile(string command, string image, string profile) {
+        if (string.IsNullOrEmpty(profile) || !string.Equals(command, image, StringComparison.Ordinal)) return null;
+        if (!profile.EndsWith(".bat", StringComparison.OrdinalIgnoreCase)) profile += ".bat";
+        return WinwsProfile.ValidName(profile) ? profile : null;
+    }
+
+    internal static string ReadStartup(string serviceName) {
+        var snapshot = Inspect(serviceName);
+        return snapshot.StartupText ?? snapshot.StatusText;
+    }
+
+    // The elevated process may read a different user's settings. Bind the request to both name and command.
+    internal static string Target(string name, string command, string expected = null) {
+        if (!ServiceDeployment.ValidName(name) || string.IsNullOrWhiteSpace(command))
+            throw new InvalidOperationException("Не удалось подтвердить службу Windows.");
+        string target = ProtectedFlowseal.HashText(name.ToUpperInvariant() + "\n" + command);
+        if (expected != null && target != expected)
+            throw new InvalidOperationException("Служба или её конфигурация изменилась. Подтвердите команду повторно.");
+        return target;
+    }
+
+    static ServiceConfiguration VerifiedConfiguration(ServiceHandle service, string serviceName, string expected = null) {
+        var config = Configuration(service, serviceName);
+        VerifyWinws(serviceName, config);
+        if (expected != null) Target(serviceName, config.BinaryPath, expected);
+        if (ServiceDeployment.ReadIdentity(serviceName, config.BinaryPath) == null)
+            throw new InvalidOperationException("Конфигурация службы не подтверждена. Возьмите её под управление в настройках.");
+        return config;
+    }
+
+    internal static Task Control(string serviceName, string action, string expected = null) {
+        if (action != "start" && action != "stop" && action != "restart")
+            throw new ArgumentOutOfRangeException("action");
+        uint rights = QueryConfig | QueryStatus;
+        if (action != "stop") rights |= Start;
+        if (action != "start") rights |= Stop;
+        return Task.Run(async () => {
+            using (var service = Open(serviceName, rights)) {
+                var config = VerifiedConfiguration(service, serviceName, expected);
+                var status = Status(service);
+                if (status.State != ServiceControllerStatus.Running && status.State != ServiceControllerStatus.Stopped)
+                    throw new InvalidOperationException("Дождитесь устойчивого состояния службы.");
+                if (action != "stop" && config.Startup == Disabled)
+                    throw new InvalidOperationException("Служба отключена. Сначала измените тип запуска.");
+                if (status.State == ServiceControllerStatus.Running && action != "start") {
+                    using (var engine = VerifyRunningEngine(status.Pid, config.BinaryPath)) {
+                        if (action == "restart") {
+                            ServiceDeployment.VerifyPackageForCommand(serviceName, config.BinaryPath);
+                            EnsureNoOtherEngine(status.Pid);
+                        }
+                        if (status.Pid != Status(service).Pid)
+                            throw new InvalidOperationException("Процесс службы изменился. Повторите команду.");
+                        if (VerifiedConfiguration(service, serviceName).BinaryPath != config.BinaryPath)
+                            throw new InvalidOperationException("Конфигурация службы изменилась перед остановкой.");
+                        ServiceControlStatus ignored;
+                        if (!ControlService(service, 1, out ignored)) throw new Win32Exception();
+                        await WaitFor(service, ServiceControllerStatus.Stopped, CancellationToken.None).ConfigureAwait(false);
+                        await WaitForProcessExit(engine, CancellationToken.None).ConfigureAwait(false);
+                    }
+                }
+                if (action != "stop" && Status(service).State != ServiceControllerStatus.Running) {
+                    StartVerified(service, serviceName, config.BinaryPath);
+                    await WaitFor(service, ServiceControllerStatus.Running, CancellationToken.None).ConfigureAwait(false);
+                }
+                if (action != "stop") {
+                    var current = VerifiedConfiguration(service, serviceName, expected);
+                    using (VerifyRunningEngine(Status(service).Pid, current.BinaryPath)) {}
+                }
+            }
+        });
+    }
+
+    static void EnsureNoOtherEngine(uint allowedPid) {
+        var processes = ConnectionSnapshot.Engines();
+        try {
+            var other = processes.FirstOrDefault(process => process.Id != (int)allowedPid);
+            if (other != null) throw new InvalidOperationException("Запуск блокирует WinWS (PID " + other.Id +
+                "). Остановите его в приложении, где он запущен.");
+        } finally { foreach (var process in processes) process.Dispose(); }
+    }
+
+    static void StartVerified(ServiceHandle service, string serviceName, string command) {
+        var config = VerifiedConfiguration(service, serviceName);
+        if (config.BinaryPath != command) throw new InvalidOperationException("Конфигурация службы изменилась перед запуском.");
+        ServiceDeployment.VerifyPackageForCommand(serviceName, config.BinaryPath);
+        if (!string.Equals(config.BinaryPath, VerifiedConfiguration(service, serviceName).BinaryPath, StringComparison.Ordinal))
+            throw new InvalidOperationException("Конфигурация службы изменилась во время проверки.");
+        EnsureNoOtherEngine(0);
+        if (!StartService(service, 0, IntPtr.Zero)) {
+            int error = Marshal.GetLastWin32Error();
+            if (error != ServiceAlreadyRunning) throw new Win32Exception(error);
         }
     }
 
-    internal static Task SetAutomatic(string serviceName, bool automatic) {
+    internal static Task SetAutomatic(string serviceName, bool automatic, string expected) {
         return Task.Run(() => {
             using (var service = Open(serviceName, QueryConfig | ChangeConfig | QueryStatus)) {
-                var config = Configuration(service,serviceName);
-                VerifyWinws(serviceName, config);
+                var config = VerifiedConfiguration(service,serviceName,expected);
                 var status = Status(service);
                 if (status.State != ServiceControllerStatus.Stopped && status.State != ServiceControllerStatus.Running)
                     throw new InvalidOperationException("Служба меняет состояние. Дождитесь завершения операции.");
                 uint desired = automatic ? Automatic : Manual;
                 if (config.Startup == desired) return;
+                if (status.State == ServiceControllerStatus.Running)
+                    using (VerifyRunningEngine(status.Pid, config.BinaryPath)) {}
+                VerifiedConfiguration(service, serviceName, expected);
                 if (!ChangeServiceConfig(service, NoChange, desired, NoChange,
                     null, null, IntPtr.Zero, null, null, null, null))
                     throw new Win32Exception();
@@ -50,7 +186,14 @@ internal static class ServiceAutomation {
         });
     }
 
-    internal static Task RunWithServicePaused(string serviceName, Func<Task> run, CancellationToken token) {
+    internal static string PauseTarget(ConnectionSnapshot snapshot) {
+        // A trial started without a running service must never stop one that appeared during UAC.
+        if (snapshot == null || !snapshot.HasService || !snapshot.Service.CanStop || snapshot.Service.Disabled)
+            return "-";
+        return Target(snapshot.Service.Name, snapshot.Service.Command);
+    }
+
+    internal static Task RunWithServicePaused(string serviceName, string expected, Func<Task> run, CancellationToken token) {
         return Task.Run(async () => {
             token.ThrowIfCancellationRequested();
             using (var service = Open(serviceName, QueryConfig | QueryStatus, optional: true)) {
@@ -61,24 +204,29 @@ internal static class ServiceAutomation {
             }
 
             using (var service = Open(serviceName, QueryConfig | QueryStatus | Stop | Start)) {
-                var config = Configuration(service,serviceName);
+                var config = VerifiedConfiguration(service,serviceName,expected);
                 var state = Status(service);
-                VerifyWinws(serviceName, config);
                 if (state.State != ServiceControllerStatus.Running || config.Startup == Disabled)
                     throw new InvalidOperationException("Дождитесь устойчивого состояния службы перед сравнением стратегий.");
+                ServiceDeployment.VerifyPackageForCommand(serviceName, config.BinaryPath);
                 using (var process = VerifyRunningEngine(state.Pid, config.BinaryPath)) {
                     VerifyNoConflicts(serviceName, process.ProcessName + " (PID " + state.Pid + ")");
                     token.ThrowIfCancellationRequested();
                     if (Status(service).Pid != state.Pid)
                         throw new InvalidOperationException("Процесс службы изменился. Запустите проверку повторно.");
 
+                    var current = VerifiedConfiguration(service, serviceName);
+                    if (current.BinaryPath != config.BinaryPath || current.Startup == Disabled)
+                        throw new InvalidOperationException("Конфигурация службы изменилась перед проверкой.");
                     ServiceControlStatus ignored;
                     if (!ControlService(service, 1, out ignored))
                         throw new Win32Exception();
                     Exception operationError = null;
                     try {
-                        await WaitFor(service, ServiceControllerStatus.Stopped, token).ConfigureAwait(false);
-                        await WaitForProcessExit(process, token).ConfigureAwait(false);
+                        // Once SCM has accepted Stop, cancellation must not race the old PID on restore.
+                        await WaitFor(service, ServiceControllerStatus.Stopped, CancellationToken.None).ConfigureAwait(false);
+                        await WaitForProcessExit(process, CancellationToken.None).ConfigureAwait(false);
+                        token.ThrowIfCancellationRequested();
                         await run().ConfigureAwait(false);
                     } catch (Exception error) {
                         operationError = error;
@@ -99,16 +247,34 @@ internal static class ServiceAutomation {
         });
     }
 
-    static Process VerifyRunningEngine(uint pid, string binaryPath) {
+    sealed class ObservedServiceProcess : IDisposable {
+        internal SafeWaitHandle Handle;
+        internal string ProcessName;
+        internal bool HasExited {
+            get {
+                uint result = WaitForSingleObject(Handle, 0);
+                if (result == uint.MaxValue) throw new Win32Exception();
+                return result == 0;
+            }
+        }
+        public void Dispose() { Handle.Dispose(); }
+    }
+
+    static ObservedServiceProcess VerifyRunningEngine(uint pid, string binaryPath) {
         if (pid == 0) throw new InvalidOperationException("Windows не сообщила PID службы.");
-        var process = Process.GetProcessById((int)pid);
+        const uint queryImageAndSynchronize = 0x1000 | 0x100000;
+        var process = new ObservedServiceProcess { Handle = OpenProcess(queryImageAndSynchronize, false, pid) };
         try {
+            if (process.Handle.IsInvalid) throw new Win32Exception();
+            int capacity = 32768;
+            var actual = new StringBuilder(capacity);
+            if (!QueryFullProcessImageName(process.Handle, 0, actual, ref capacity)) throw new Win32Exception();
             string expected = Environment.ExpandEnvironmentVariables(BinaryPath(binaryPath));
-            if (!string.Equals(process.MainModule.FileName, expected, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(actual.ToString(), expected, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Движок службы не совпадает с запущенным процессом.");
-            // Hold the original kernel process handle across Windows reusing the numeric PID.
-            if (process.Handle == IntPtr.Zero || process.HasExited)
+            if (process.HasExited)
                 throw new InvalidOperationException("Процесс службы завершился. Запустите проверку повторно.");
+            process.ProcessName = Path.GetFileNameWithoutExtension(expected);
             return process;
         } catch { process.Dispose(); throw; }
     }
@@ -129,19 +295,18 @@ internal static class ServiceAutomation {
 
     static async Task Restore(ServiceHandle service,string serviceName,string previousBinaryPath) {
         var status = Status(service);
-        if (status.State == ServiceControllerStatus.Running) return;
         if (status.State == ServiceControllerStatus.StopPending)
             await WaitFor(service, ServiceControllerStatus.Stopped, CancellationToken.None).ConfigureAwait(false);
         status = Status(service);
         if (status.State == ServiceControllerStatus.Stopped) {
             if (!string.Equals(Configuration(service,serviceName).BinaryPath, previousBinaryPath, StringComparison.Ordinal))
                 throw new InvalidOperationException("Конфигурация службы изменилась во время проверки.");
-            if (!StartService(service, 0, IntPtr.Zero)) {
-                int error = Marshal.GetLastWin32Error();
-                if (error != ServiceAlreadyRunning) throw new Win32Exception(error);
-            }
+            StartVerified(service, serviceName, previousBinaryPath);
         }
         await WaitFor(service, ServiceControllerStatus.Running, CancellationToken.None).ConfigureAwait(false);
+        if (VerifiedConfiguration(service, serviceName).BinaryPath != previousBinaryPath)
+            throw new InvalidOperationException("Конфигурация службы изменилась во время восстановления.");
+        using (VerifyRunningEngine(Status(service).Pid, previousBinaryPath)) {}
     }
 
     static async Task WaitFor(ServiceHandle service, ServiceControllerStatus target, CancellationToken token) {
@@ -153,7 +318,7 @@ internal static class ServiceAutomation {
         }
     }
 
-    static async Task WaitForProcessExit(Process process, CancellationToken token) {
+    static async Task WaitForProcessExit(ObservedServiceProcess process, CancellationToken token) {
         var duration = Stopwatch.StartNew();
         while (!process.HasExited) {
             if (duration.Elapsed >= TransitionTimeout)
@@ -162,11 +327,19 @@ internal static class ServiceAutomation {
         }
     }
 
+    static bool IsWinws(ServiceConfiguration config) {
+        string path = Environment.ExpandEnvironmentVariables(BinaryPath(config.BinaryPath));
+        if (config.ServiceType != OwnProcess || path.Length < 4 || path[1] != ':' || path[2] != Path.DirectorySeparatorChar)
+            return false;
+        if (path.IndexOf(' ') >= 0 && !config.BinaryPath.TrimStart().StartsWith("\"", StringComparison.Ordinal))
+            return false;
+        string binary = Path.GetFileName(path);
+        return string.Equals(binary, "winws.exe", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(binary, "winws2.exe", StringComparison.OrdinalIgnoreCase);
+    }
+
     static void VerifyWinws(string serviceName, ServiceConfiguration config) {
-        string binary = BinaryName(config.BinaryPath);
-        if ((config.ServiceType & OwnProcess) == 0 ||
-            !(string.Equals(binary, "winws.exe", StringComparison.OrdinalIgnoreCase) ||
-              string.Equals(binary, "winws2.exe", StringComparison.OrdinalIgnoreCase)))
+        if (!IsWinws(config))
             throw new InvalidOperationException("Служба " + serviceName + " не запускает WinWS напрямую.");
     }
 
@@ -262,6 +435,12 @@ internal static class ServiceAutomation {
 
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern ServiceHandle OpenSCManager(string machine, string database, uint access);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern SafeWaitHandle OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool QueryFullProcessImageName(SafeWaitHandle process, uint flags, StringBuilder image, ref int length);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint WaitForSingleObject(SafeWaitHandle handle, uint timeout);
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern ServiceHandle OpenService(ServiceHandle scm, string name, uint access);
     [DllImport("advapi32.dll", SetLastError = true)]

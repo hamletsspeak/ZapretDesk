@@ -34,11 +34,12 @@ partial class Program {
         var copy=Control(actions,"Скопировать ссылку","tg-copy");
         var session=Control(main,"Запустить в текущем сеансе","tg-session");
 
-        var boxes=Columns(Panel,1,1);
-        var settings=Card(boxes,"Настройки","\uE713");
+        var left=new StackPanel();var right=new StackPanel();
+        Pair(Panel,left,right,1,1);
+        var settings=Card(left,"Настройки","\uE713");
         var summary=Note(settings,"");
         var edit=Control(settings,"Настроить","tg-settings");
-        var tools=Card(boxes,"Обновления и журнал","\uE895",1);
+        var tools=Card(right,"Обновления и журнал","\uE895");
         Note(tools,"Модуль загружается из официального релиза Flowseal.");
         var updates=Flow(tools);
         var update=Control(updates,"Проверить обновления","tg-update");
@@ -49,7 +50,9 @@ partial class Program {
         refreshTelegramPage=()=>{
             var proxy=telegramProxy;
             bool waiting=telegramOperation!=null;
+            bool missing=proxy!=null&&!proxy.Listener.Available;
             state.Text=proxy==null?(telegramExternal?"Уже работает TG WS Proxy":"Прокси остановлен"):
+                missing?(proxy.Listener.Lost?"Прокси потерял локальный порт":"Проверяем локальный порт…"):
                 "Прокси работает · 127.0.0.1:"+proxy.Settings.Port;
             if(proxy!=null && proxy.UsesElevatedSession)state.Text+=" · текущий сеанс Windows";
             if(waiting)state.Text="Выполняется операция…";
@@ -61,8 +64,9 @@ partial class Program {
                 ?"Закройте отдельный TG WS Proxy через его значок в трее, затем запустите прокси здесь."
                 :"Откройте ссылку и подтвердите добавление прокси в Telegram Desktop.");
             bool conflict=telegramExternal&&proxy==null&&!waiting;
-            state.SetResourceReference(TextBlock.ForegroundProperty,conflict?"Warn":proxy!=null?"Good":"Ink");
+            state.SetResourceReference(TextBlock.ForegroundProperty,conflict||missing?"Warn":proxy!=null?"Good":"Ink");
             if(conflict)feedback.Text="Закройте отдельный прокси через значок в трее и проверьте снова.";
+            else if(missing&&!waiting)feedback.Text="TG WS Proxy не обслуживает 127.0.0.1:"+proxy.Settings.Port+". Дождитесь восстановления или перезапустите прокси.";
             else if(proxy==null&&!waiting&&telegramStatus==null)feedback.Text="Запустите локальный прокси, чтобы подключить Telegram Desktop.";
             retry.Visibility=conflict?Visibility.Visible:Visibility.Collapsed;
             start.Visibility=!waiting&&!conflict&&proxy==null?Visibility.Visible:Visibility.Collapsed;
@@ -76,8 +80,7 @@ partial class Program {
             stop.Content=waiting?"Отменить":"Остановить";
             stop.IsEnabled=waiting||proxy!=null;
             restart.IsEnabled=!waiting&&proxy!=null;
-            connect.IsEnabled=!waiting&&proxy!=null;
-            copy.IsEnabled=!waiting&&proxy!=null;
+            connect.IsEnabled=copy.IsEnabled=!waiting&&proxy!=null&&!missing;
             update.IsEnabled=!waiting;
             edit.IsEnabled=!waiting;
             log.IsEnabled=!waiting&&telegramBinary!=null;
@@ -104,13 +107,23 @@ partial class Program {
             bool external=TelegramProxyRuntime.IsExternalRunning();
             if(external!=telegramExternal){if(!external)telegramStatus=null;telegramExternal=external;RefreshTelegramPage();}
         }
-        if(telegramProxy!=null && telegramOperation==null && !telegramProxy.ProcessAlive) {
+        if(telegramProxy!=null && telegramOperation==null) {
+            if(telegramProxy.ProcessAlive){CheckTelegramListener();return;}
             telegramProxy.Dispose();
             telegramProxy=null;
             telegramStatus="Процесс TG WS Proxy завершился. Проверьте журнал или попробуйте запустить его снова.";
             core.Log("[Ошибка] Процесс TG WS Proxy завершился.");
             RefreshTelegramPage();
         }
+    }
+
+    bool CheckTelegramListener() {
+        var listener=telegramProxy.Listener;
+        bool owned;
+        try {owned=telegramProxy.OwnsListener();}
+        catch(System.ComponentModel.Win32Exception){owned=false;}
+        if(listener.Record(owned))RefreshTelegramPage();
+        return listener.Available;
     }
 
     void CloseTelegram() {
@@ -126,33 +139,44 @@ partial class Program {
         catch {core.Settings.Telegram=previous;throw;}
     }
 
-    async Task TelegramCommand(string command) {
+    async Task TelegramCommand(string command, TelegramProxyOptions pendingSettings=null) {
         if(command=="tg-stop" && telegramOperation!=null) {
             telegramOperation.Cancel();
             return;
         }
         if(telegramOperation!=null||telegramClosing)return;
         if(command=="tg-github"){Open(TelegramProxyRelease.ReleasesUrl);return;}
-        if(command=="tg-copy"){
-            if(telegramProxy!=null)Clipboard.SetText(telegramProxy.Settings.Link);
+        if(command=="tg-copy"||command=="tg-open"){
+            if(telegramProxy==null||!CheckTelegramListener())return;
+            if(command=="tg-copy"){
+                Clipboard.SetText(telegramProxy.Settings.Link);
+                telegramStatus="Ссылка скопирована. Откройте её в Telegram Desktop.";
+            } else {
+                try {Open(telegramProxy.Settings.Link);telegramStatus="Подтвердите добавление прокси в Telegram Desktop.";}
+                catch(System.ComponentModel.Win32Exception){telegramStatus="Не найден обработчик ссылок Telegram. Скопируйте ссылку и откройте её в Telegram Desktop.";}
+            }
+            RefreshTelegramPage();
             return;
         }
         if(command=="tg-log"){TelegramLog();return;}
         if(command=="tg-diagnostic"){await TelegramDiagnostics();return;}
+        bool permitSession=(pendingSettings??TelegramSettings).AllowElevatedSession;
         if(command=="tg-session"){
             if(MessageBox.Show(w,"Windows не предоставила обычный токен. Запустить свежий официальный TG WS Proxy с правами текущего сеанса администратора?",
                 "TG WS Proxy",MessageBoxButton.YesNo,MessageBoxImage.Question)!=MessageBoxResult.Yes)return;
-            telegramSessionConsent=true;
+            permitSession=true;
             command="tg-start";
         }
         if(command=="tg-settings"){
             var next=ShowTelegramSettings(TelegramSettings);
             if(next==null)return;
+            if(telegramProxy!=null){
+                await TelegramCommand("tg-restart",next);
+                return;
+            }
             SaveTelegram(next);
             telegramStatus="Настройки сохранены.";
             RefreshTelegramPage();
-            if(telegramProxy==null)return;
-            await TelegramCommand("tg-restart");
             return;
         }
         if(telegramProxy==null && command!="tg-update" && command!="tg-stop" && TelegramProxyRuntime.IsExternalRunning()){
@@ -183,19 +207,19 @@ partial class Program {
                     core.Log("TG WS Proxy остановлен.");
                     return;
                 }
-                var options=TelegramSettings.Copy();
-                if(!TelegramProxyOptions.ValidSecret(options.Secret)){
-                    options.Secret=TelegramProxyOptions.GenerateSecret();
-                    SaveTelegram(options);
-                }
+                var options=(pendingSettings??TelegramSettings).Copy();
+                bool newSecret=!TelegramProxyOptions.ValidSecret(options.Secret);
+                if(newSecret)options.Secret=TelegramProxyOptions.GenerateSecret();
                 if(telegramProxy==null||command=="tg-restart") {
                     telegramBinary=await Task.Run(()=>TelegramProxyRelease.FindVerified(TelegramHome));
+                    operation.Token.ThrowIfCancellationRequested();
                     if(telegramBinary==null) {
                         telegramStatus="Загружаем официальный модуль с GitHub…";RefreshTelegramPage();
                         telegramBinary=await TelegramProxyRelease.GetLatestAsync(TelegramHome,operation.Token);
                     }
                     var previous=telegramProxy;
                     if(previous!=null){
+                        operation.Token.ThrowIfCancellationRequested();
                         if(options.Port!=previous.Settings.Port)TelegramProxyRuntime.CheckFreePort(options.Port);
                         retired=previous;
                         previous.Dispose();
@@ -204,19 +228,20 @@ partial class Program {
                     }
                     telegramStatus="Ожидаем открытия порта 127.0.0.1:"+options.Port+"…";RefreshTelegramPage();
                     var binary=telegramBinary;
-                    var runtime=await StartTelegramProxy(binary,options,operation.Token,telegramSessionConsent||options.AllowElevatedSession);
-                    if(operation.IsCancellationRequested){runtime.Dispose();operation.Token.ThrowIfCancellationRequested();}
+                    var runtime=await StartTelegramProxy(binary,options,operation.Token,permitSession);
+                    try {
+                        operation.Token.ThrowIfCancellationRequested();
+                        // Publish the new settings only once the replacement owns its listener.
+                        if(pendingSettings!=null||newSecret)SaveTelegram(options);
+                    } catch {runtime.Dispose();throw;}
                     telegramProxy=runtime;
                     telegramLastStarted=runtime.Binary;
+                    if(runtime.UsesElevatedSession)trustedSessionBinary=runtime.Binary;
                     telegramSessionOffer=false;
                     core.Log("TG WS Proxy "+telegramProxy.Binary.Version+" запущен на локальном порту "+options.Port+".");
                 }
-                if(command=="tg-open"){
-                    try {Open(telegramProxy.Settings.Link);}
-                    catch(System.ComponentModel.Win32Exception){telegramStatus="Не найден обработчик ссылок Telegram. Скопируйте ссылку и откройте её в Telegram Desktop.";return;}
-                }
                 telegramStatus="Порт подтверждён. Доступность переписки и медиа можно проверить в Telegram.";
-            } catch(OperationCanceledException){telegramStatus="Операция отменена.";}
+            } catch(OperationCanceledException){failureMessage=telegramStatus="Операция отменена.";}
             catch(TelegramTokenException error){
                 telegramSessionOffer=true;
                 failureMessage=error.Message;
@@ -229,9 +254,20 @@ partial class Program {
                 core.Log("[Ошибка] TG WS Proxy: "+telegramStatus);
             }
 
-            if(failureMessage!=null && retired!=null && !telegramClosing && !operation.IsCancellationRequested) {
+            if(failureMessage!=null && retired!=null && !telegramClosing) {
+                if(operation.IsCancellationRequested){
+                    operation.Dispose();
+                    telegramOperation=operation=new CancellationTokenSource();
+                }
+                telegramStatus="Восстанавливаем предыдущие параметры прокси…";
+                RefreshTelegramPage();
                 try {
-                    telegramProxy=await StartTelegramProxy(retired.Binary,retired.Settings,operation.Token,retired.UsesElevatedSession);
+                    for(int wait=0;retired.ProcessAlive&&wait<40;wait++)await Task.Delay(100,operation.Token);
+                    var restored=await StartTelegramProxy(retired.Binary,retired.Settings,operation.Token,
+                        permitSession && retired.UsesElevatedSession && retired.Binary==trustedSessionBinary);
+                    if(operation.IsCancellationRequested){restored.Dispose();operation.Token.ThrowIfCancellationRequested();}
+                    telegramProxy=restored;
+                    telegramSessionOffer=false;
                     telegramStatus=failureMessage+" Восстановлены предыдущие параметры запуска.";
                 } catch(Exception error) {telegramStatus=failureMessage+" Восстановление не удалось. "+error.GetBaseException().Message;}
             }

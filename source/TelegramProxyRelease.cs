@@ -25,6 +25,10 @@ internal sealed class TelegramProxyBinary {
         Version = version;
         sha256 = digest;
     }
+    internal TelegramProxyBinary TrustedCopy(TelegramProxyBinary trusted) {
+        // Keep the digest from GitHub even if a replacement cache manifest names the same file.
+        return trusted!=null && string.Equals(trusted.Path,Path,StringComparison.OrdinalIgnoreCase)?trusted:null;
+    }
     internal FileStream OpenVerified() {
         var file=new FileStream(Path,FileMode.Open,FileAccess.Read,FileShare.Read);
         try {
@@ -49,7 +53,9 @@ internal static class TelegramProxyRelease {
     static readonly HttpClient Client = MakeClient();
 
     static HttpClient MakeClient() {
+#if !NET10_0_OR_GREATER
         ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+#endif
         var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) {
             Timeout = TimeSpan.FromSeconds(30),
             MaxResponseContentBufferSize = 2 * 1024 * 1024

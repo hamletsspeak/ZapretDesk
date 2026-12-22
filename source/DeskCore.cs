@@ -6,7 +6,6 @@ using System.Linq;
 using System.Net.NetworkInformation;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
-using System.ServiceProcess;
 using System.Threading.Tasks;
 
 [DataContract]
@@ -87,19 +86,20 @@ public class DeskCore {
 
     void ReadRecentEvents() {
         if (!File.Exists(LogFile)) return;
-        // The dashboard only needs the most recent 100 complete lines.
-        using (var stream = new FileStream(LogFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
+        // Bound the scan even if a damaged file has no line breaks.
+        using (var stream = new FileStream(LogFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
             long offset = stream.Length;
+            long limit = Math.Max(0, offset - 512 * 1024);
             int lines = 0;
             byte[] buffer = new byte[4096];
-            while (offset > 0 && lines <= 100) {
-                int count = (int)Math.Min(offset, buffer.Length);
+            while (offset > limit && lines <= 100) {
+                int count = (int)Math.Min(offset - limit, buffer.Length);
                 offset -= count;
                 stream.Position = offset;
                 int read = stream.Read(buffer, 0, count);
                 for (int i = 0; i < read; i++) if (buffer[i] == 10) lines++;
             }
-            stream.Position = offset;
+            stream.Position = Math.Max(0, offset - 1);
             using (var reader = new StreamReader(stream)) {
                 if (offset > 0) reader.ReadLine();
                 string line;
@@ -133,8 +133,20 @@ public class DeskCore {
         }
     }
 
+    internal static bool HasEventTime(string line) {
+        if (line.Length < 17 || string.CompareOrdinal(line, 14, "   ", 0, 3) != 0) return false;
+        DateTime stamp;
+        // There is no year in the log. Use a leap year to accept 29 February.
+        return DateTime.TryParseExact(line.Substring(0, 14) + " 2000", "dd.MM HH:mm:ss yyyy",
+            System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out stamp);
+    }
+
+    internal static string EventMessage(string line) {
+        return HasEventTime(line) ? line.Substring(17) : line;
+    }
+
     public void Log(string message) {
-        string line = DateTime.Now.ToString("dd.MM HH:mm:ss") + "   " + message.Replace("\r", " ").Replace("\n", " ");
+        string line = DateTime.Now.ToString("dd.MM HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture) + "   " + message.Replace("\r", " ").Replace("\n", " ");
         Events.Insert(0, line);
         if (Events.Count > 100) Events.RemoveAt(100);
         try {
@@ -160,52 +172,15 @@ public class DeskCore {
     }
 
     public string ServiceState() {
-        try {
-            using (var service = new ServiceController(Settings.Service)) return service.Status.ToString();
-        } catch (InvalidOperationException ex) {
-            var native = ex.GetBaseException() as System.ComponentModel.Win32Exception;
-            return native != null && native.NativeErrorCode == 5 ? "Нет доступа" : "Недоступна";
-        } catch (System.ComponentModel.Win32Exception ex) {
-            return ex.NativeErrorCode == 5 ? "Нет доступа" : "Недоступна";
-        }
-    }
-
-    static void WaitForStableStatus(ServiceController service) {
-        var timeout = TimeSpan.FromSeconds(25);
-        switch (service.Status) {
-            case ServiceControllerStatus.StartPending:
-            case ServiceControllerStatus.ContinuePending:
-                service.WaitForStatus(ServiceControllerStatus.Running, timeout);
-                break;
-            case ServiceControllerStatus.StopPending:
-                service.WaitForStatus(ServiceControllerStatus.Stopped, timeout);
-                break;
-            case ServiceControllerStatus.PausePending:
-                service.WaitForStatus(ServiceControllerStatus.Paused, timeout);
-                break;
-        }
-        service.Refresh();
+        var snapshot = ServiceAutomation.Inspect(Settings.Service);
+        if (snapshot.Kind == ServiceKind.Missing) return "Недоступна";
+        if (snapshot.Kind == ServiceKind.Verified || snapshot.Kind == ServiceKind.External)
+            return snapshot.State.ToString();
+        return snapshot.StatusText;
     }
 
     public Task ServiceAction(string action) {
-        if (action != "start" && action != "stop" && action != "restart") throw new ArgumentOutOfRangeException("action");
-        string name = Settings.Service;
-        return Task.Run(delegate {
-            using (var service = new ServiceController(name)) {
-                var timeout = TimeSpan.FromSeconds(25);
-                WaitForStableStatus(service);
-                if (action != "start" && service.Status != ServiceControllerStatus.Stopped) {
-                    service.Stop();
-                    service.WaitForStatus(ServiceControllerStatus.Stopped, timeout);
-                }
-                service.Refresh();
-                if (action != "stop" && service.Status != ServiceControllerStatus.Running) {
-                    if (service.Status == ServiceControllerStatus.Paused) service.Continue();
-                    else service.Start();
-                    service.WaitForStatus(ServiceControllerStatus.Running, timeout);
-                }
-            }
-        });
+        return ServiceAutomation.Control(Settings.Service, action);
     }
 
     public Tuple<bool,string> Engine() {

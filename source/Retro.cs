@@ -75,28 +75,30 @@ partial class Program {
         };
         w.ContentRendered+=delegate{ResizeRetro();};
         Find<Grid>("Navigation").SizeChanged+=delegate{ResizeRetro();};
-        w.StateChanged+=delegate{Find<Button>("cap1").Content=w.WindowState==WindowState.Maximized?"\uE923":"\uE922";};
+        w.StateChanged+=delegate{
+            var maximize=Find<Button>("cap1");
+            bool maximized=w.WindowState==WindowState.Maximized;
+            maximize.Content=maximized?"\uE923":"\uE922";
+            AutomationProperties.SetName(maximize,maximized?"Восстановить":"Развернуть");
+        };
         ResizeRetro();
     }
     void LayoutSub(double width){
         var subnav=Find<WrapPanel>("Secondary");
         Grid.SetRow(subnav,width<1060?1:0);subnav.HorizontalAlignment=width<1060?HorizontalAlignment.Left:HorizontalAlignment.Right;
         Find<TextBlock>("TitleText").FontSize=width<640?27:36;
-        var narrow=page==8&&width>0&&width<840;
-        Find<Border>("Sub").Width=narrow?900:double.NaN;
-        Find<ScrollViewer>("ContentScroll").HorizontalScrollBarVisibility=narrow?ScrollBarVisibility.Auto:ScrollBarVisibility.Disabled;
     }
     void Navigation(int index){
         LayoutSub(Find<Grid>("Navigation").ActualWidth);
         int group=index<2?index:index==2||index==3||index==7?2:3;
         for(int i=0;i<4;i++){
             tabs[i].SetResourceReference(Button.ForegroundProperty,i==group?"Ink":"Muted");
-            tabs[i].BorderBrush=i==group?(Brush)w.Resources["Link"]:Brushes.Transparent;
+            if(i==group)tabs[i].SetResourceReference(Button.BorderBrushProperty,"Link");
+            else tabs[i].BorderBrush=Brushes.Transparent;
         }
         Find<Button>("MenuButton").Content=sections[group]+"  ▾";
         var secondary=Find<WrapPanel>("Secondary");
         secondary.Children.Clear();
-        Find<StackPanel>("Overview").Visibility=Visibility.Collapsed;
         Find<TextBlock>("Subtitle").Visibility=Visibility.Collapsed;
         if(group==2||group==3){
             foreach(int id in group==2?new[]{2,3,7}:new[]{4,9,6,5,8}){
@@ -127,17 +129,33 @@ partial class Program {
         Set("Failure",text??"");Find<TextBlock>("Failure").Visibility=string.IsNullOrEmpty(text)?Visibility.Collapsed:Visibility.Visible;
         if(!string.IsNullOrEmpty(text))core.Log("[Ошибка] "+text);
     }
-    void PaintEngine(bool running,string service,string strategy,string elapsed){
+    void ShowConnectionDetail(string message){
+        var detail=Find<TextBlock>("Detail");
+        detail.Text=message??"";
+        detail.Visibility=string.IsNullOrWhiteSpace(message)?Visibility.Collapsed:Visibility.Visible;
+    }
+    void PaintEngine(ConnectionSnapshot state){
+        bool running=state!=null && state.EngineRunning;
         lit=running;InkPanel();Find<TextBlock>("State").ToolTip=null;
-        Set("State",running?"WinWS работает":"WinWS остановлен");
-        Set("Meta","Стратегия: "+(string.IsNullOrEmpty(strategy)?"—":Path.GetFileNameWithoutExtension(strategy))+"   ·   В работе: "+(running&&elapsed!="Нет доступа"?elapsed:"—"));
+        Set("State",state==null?"Статус неизвестен":running?"WinWS работает":"WinWS остановлен");
+        string profile=running&&!string.IsNullOrWhiteSpace(state.Profile)?Path.GetFileNameWithoutExtension(state.Profile):null;
+        Set("Meta",running?state.OwnerText+"   ·   "+(profile==null?"Профиль не определён":"Активная стратегия: "+profile)+
+            "   ·   В работе: "+state.Elapsed:"Активная стратегия: —");
+        var connect=Find<Button>("AutoConnectButton");
+        bool managed=state!=null&&state.HasManaged;
+        connect.Visibility=managed||(!running&&observedBypass.Length==0)?Visibility.Visible:Visibility.Collapsed;
+        connect.IsEnabled=state!=null&&!busy&&trialCancellation==null&&!checking&&!syncing;
+        Set("AutoConnectLabel",managed?"Остановить профиль":"Автоподключение");
+        var service=state==null?null:state.Service;
+        bool stop=service!=null && service.CanStop, start=service!=null && service.CanStart;
         var b=Find<Button>("Switch");
-        Set("ServiceReading","Служба Windows · "+(string.IsNullOrWhiteSpace(service)?"нет данных":service.ToLowerInvariant()));
-        b.Tag=service=="Активна"?"stop":service=="Остановлена"?"start":"nav4";
-        b.IsEnabled=servicePending==null&&!busy&&trialCancellation==null;
-        Set("SwitchLabel",servicePending??(service=="Активна"?"Остановить службу":service=="Остановлена"?"Запустить службу":"Управление службой"));
-        Find<TextBlock>("ServiceMark").FontFamily=new FontFamily(service=="Активна"?"Segoe UI Symbol":"Segoe MDL2 Assets");
-        Set("ServiceMark",service=="Активна"?"\u25A0":service=="Остановлена"?"\uE768":"\uE713");
+        Set("ServiceReading","Служба Windows · "+(service==null?"нет данных":service.StatusText.ToLowerInvariant()));
+        b.Tag=stop?"stop":start?"start":"nav4";
+        b.IsEnabled=servicePending==null&&!busy&&trialCancellation==null&&!(start&&state.HasExternal);
+        b.ToolTip=start&&state.HasExternal?"Остановите внешний процесс WinWS в приложении, где он запущен.":null;
+        Set("SwitchLabel",servicePending??(stop?"Остановить службу":start?(state.HasManaged?"Переключиться на службу":"Запустить службу"):"Управление службой"));
+        Find<TextBlock>("ServiceMark").FontFamily=new FontFamily(stop?"Segoe UI Symbol":"Segoe MDL2 Assets");
+        Set("ServiceMark",stop?"\u25A0":start?"\uE768":"\uE713");
         ResizeRetro();
     }
     void ResizeRetro(){
@@ -161,6 +179,8 @@ partial class Program {
         Find<TextBlock>("State").FontSize=small?30:width<900?36:width<1120?40:46;
         Find<TextBlock>("State").LineHeight=small?38:width<900?44:width<1120?48:56;
         Find<TextBlock>("Meta").FontSize=small?16:20;
+        Find<TextBlock>("SwitchLabel").FontSize=small?16:19;
+        DockPanel.SetDock(Find<Button>("AutoConnectButton"),small?Dock.Bottom:Dock.Right);
         Find<TextBlock>("ReachTitle").FontSize=small?21:28;
         Find<TextBlock>("CheckSummary").FontSize=small?14:18;
         var check=Find<Button>("CheckButton");
@@ -231,7 +251,7 @@ partial class Program {
         r.Mark.Margin=new Thickness(0,0,ok==null?0:12,0);
         foreach(var t in new[]{r.Mark,r.Status}){
             if(t==r.Mark&&ok==true)t.Foreground=Brush("#182015");
-            else if(timeout)t.Foreground=Brush(core.Settings.Light?"#865400":"#F4BE65");
+            else if(timeout)t.SetResourceReference(TextBlock.ForegroundProperty,"Caution");
             else t.SetResourceReference(TextBlock.ForegroundProperty,ok==null?"Muted":ok.Value?"Good":"Warn");
         }
     }
@@ -244,7 +264,8 @@ partial class Program {
         bool hadFocus=check.IsKeyboardFocused;
         bool moved=false;
         KeyboardFocusChangedEventHandler track=(o,e)=>{if(e.NewFocus!=null&&e.NewFocus!=check)moved=true;};
-        check.IsEnabled=false;w.PreviewGotKeyboardFocus+=track;Set("CheckLabel","Проверяем…");
+        check.IsEnabled=false;Find<Button>("AutoConnectButton").IsEnabled=false;
+        w.PreviewGotKeyboardFocus+=track;Set("CheckLabel","Проверяем…");
         var batch=new Tuple<string,string,bool>[rows.Length];
         int finished=0;
         try{
@@ -268,6 +289,7 @@ partial class Program {
             Set("CheckSummary","Не удалось выполнить проверку. "+ex.GetBaseException().Message+(previous==null?"":" · Данные на "+completedAt));
         }finally{
             checking=false;check.IsEnabled=true;Set("CheckLabel","Проверить сайты");
+            Find<Button>("AutoConnectButton").IsEnabled=connectionState!=null&&!busy&&trialCancellation==null&&!syncing;
             w.PreviewGotKeyboardFocus-=track;
             if(page==0&&hadFocus&&!moved)check.Focus();
             var block=Find<TextBlock>("CheckSummary");

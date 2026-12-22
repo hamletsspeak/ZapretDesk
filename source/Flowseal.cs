@@ -2,7 +2,9 @@ using System;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+#if !NET10_0_OR_GREATER
 using System.Net;
+#endif
 using System.Net.Http;
 using System.Runtime.Serialization.Json;
 using System.Security.Cryptography;
@@ -19,7 +21,9 @@ static class Flowseal {
     static HttpClient CreateClient() {
         var client = new HttpClient { Timeout = TimeSpan.FromSeconds(45), MaxResponseContentBufferSize = 4 * 1024 * 1024 };
         client.DefaultRequestHeaders.UserAgent.ParseAdd("ZapretDesk/1.0");
+#if !NET10_0_OR_GREATER
         ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+#endif
         return client;
     }
 
@@ -31,8 +35,19 @@ static class Flowseal {
                                  File.Exists(Path.Combine(d, "bin", "winws2.exe")));
     }
 
-    internal static async Task<Tuple<string,string>> Fetch(string home,string expected=null) {
-        byte[] json = await Client.GetByteArrayAsync(Api).ConfigureAwait(false);
+    sealed class Release {
+        internal string Version, Url, Digest;
+        internal long Id, Size;
+    }
+
+    static async Task<Release> ReadRelease(string expected, bool pinned, CancellationToken token) {
+        string endpoint = pinned ? "https://api.github.com/repos/Flowseal/zapret-discord-youtube/releases/tags/" +
+            Uri.EscapeDataString(expected) : Api;
+        byte[] json;
+        using (var response = await Client.GetAsync(endpoint, token).ConfigureAwait(false)) {
+            response.EnsureSuccessStatusCode();
+            json = await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+        }
         XElement doc;
         using (var reader = JsonReaderWriterFactory.CreateJsonReader(json, XmlDictionaryReaderQuotas.Max)) {
             doc = XElement.Load(reader);
@@ -48,11 +63,17 @@ static class Flowseal {
         string digest = (string)asset.Element("digest") ?? "";
         long id, size;
         if (string.IsNullOrWhiteSpace(version) || !long.TryParse((string)asset.Element("id"), out id) || id < 1 ||
-            !long.TryParse((string)asset.Element("size"), out size) || size <= 0 ||
+            !long.TryParse((string)asset.Element("size"), out size) || size <= 0 || size > 100 * 1024 * 1024 ||
             !url.StartsWith(ReleasePrefix, StringComparison.OrdinalIgnoreCase) ||
             !digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) || digest.Length != 71)
             throw new IOException("GitHub вернул неполные данные ZIP-архива.");
+        return new Release { Version = version, Url = url, Digest = digest, Id = id, Size = size };
+    }
 
+    internal static async Task<Tuple<string,string>> Fetch(string home,string expected=null) {
+        var release = await ReadRelease(expected, false, CancellationToken.None).ConfigureAwait(false);
+        string version = release.Version;
+        long id = release.Id;
         string root = Path.Combine(Path.GetFullPath(home), "Flowseal");
         Directory.CreateDirectory(root);
         string dest = Path.Combine(root, id.ToString(System.Globalization.CultureInfo.InvariantCulture));
@@ -73,16 +94,7 @@ static class Flowseal {
         string archivePath = Path.Combine(stage, "release.zip");
         string contents = Path.Combine(stage, "contents");
         try {
-            await Download(url, size, archivePath).ConfigureAwait(false);
-            using (var stream = File.OpenRead(archivePath)) {
-                using (var sha = SHA256.Create()) {
-                    string actual = "sha256:" + BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "");
-                    if (!string.Equals(actual, digest, StringComparison.OrdinalIgnoreCase))
-                        throw new IOException("Контрольная сумма SHA-256 не совпадает с опубликованной на GitHub.");
-                }
-                stream.Position = 0;
-                Extract(stream, contents);
-            }
+            await ExtractRelease(release, archivePath, contents, CancellationToken.None).ConfigureAwait(false);
             string installed = Profiles(contents);
             if (installed == null) throw new IOException("В сборке отсутствуют стратегии или WinWS.");
             try {
@@ -97,9 +109,30 @@ static class Flowseal {
         }
     }
 
-    static async Task Download(string url, long expected, string outputPath) {
-        using (var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(3)))
-        using (var response = await Client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false)) {
+    internal static async Task FetchVerified(string version, string staging, CancellationToken token) {
+        var release = await ReadRelease(version, true, token).ConfigureAwait(false);
+        string archive = Path.Combine(staging, "release.zip");
+        await ExtractRelease(release, archive, Path.Combine(staging, "contents"), token).ConfigureAwait(false);
+        File.Delete(archive);
+    }
+
+    static async Task ExtractRelease(Release release, string archive, string contents, CancellationToken token) {
+        await Download(release.Url, release.Size, archive, token).ConfigureAwait(false);
+        using (var stream = File.OpenRead(archive)) {
+            using (var sha = SHA256.Create()) {
+                string actual = "sha256:" + BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "");
+                if (!string.Equals(actual, release.Digest, StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("Контрольная сумма SHA-256 не совпадает с опубликованной на GitHub.");
+            }
+            stream.Position = 0;
+            Extract(stream, contents, token);
+        }
+    }
+
+    static async Task Download(string url, long expected, string outputPath, CancellationToken token) {
+        using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token)) {
+            deadline.CancelAfter(TimeSpan.FromMinutes(3));
+            using (var response = await Client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false)) {
             response.EnsureSuccessStatusCode();
             using (var input = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
             using (var file = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true)) {
@@ -113,14 +146,18 @@ static class Flowseal {
                 }
                 if (total != expected) throw new IOException("Архив загружен не полностью.");
             }
+            }
         }
     }
 
-    static void Extract(Stream stream, string target) {
+    static void Extract(Stream stream, string target, CancellationToken token) {
         Directory.CreateDirectory(target);
         string prefix = Path.GetFullPath(target) + Path.DirectorySeparatorChar;
         using (var zip = new ZipArchive(stream, ZipArchiveMode.Read, true)) {
+            if (zip.Entries.Count > 4096 || zip.Entries.Sum(entry => entry.Length) > 250 * 1024 * 1024)
+                throw new IOException("Архив Flowseal превышает допустимый размер после распаковки.");
             foreach (var entry in zip.Entries) {
+                token.ThrowIfCancellationRequested();
                 string name = entry.FullName;
                 if (Path.IsPathRooted(name) || name.IndexOf(':') >= 0)
                     throw new IOException("Недопустимый путь в архиве.");
@@ -142,15 +179,26 @@ partial class Program {
     bool syncing;
     string syncStatus="Подготовка автоматической загрузки…";
     async Task SyncFlowseal(string expected=null){
-        if(expected==null&&CatalogProfiles().Length>0){await CheckRelease();return;}
-        if(syncing||trialCancellation!=null)return;
+        if(syncing||checkingRelease||trialCancellation!=null||busy)return;
+        if(expected==null){
+            try {
+                if(CatalogProfiles().Length>0){await CheckRelease();return;}
+            } catch(Exception error) {
+                syncStatus="Не удалось открыть каталог Flowseal. "+error.Message;
+                core.Log("[Ошибка] "+syncStatus);
+                if(page==1||page==6)Navigate(page);
+                return;
+            }
+        }
         syncing=true;syncStatus="Проверяем релиз на GitHub…";
         if(page==1||page==6)Navigate(page);
         try{
             var data=await Task.Run(()=>Flowseal.Fetch(core.Home,expected));
+            string oldFolder=core.Settings.Folder;
+            bool changed=!string.Equals(oldFolder,data.Item1,StringComparison.OrdinalIgnoreCase) || core.Settings.Release!=data.Item2;
+            if(changed)await Task.Run(()=>FlowsealPreferences.Apply(core.Home,data.Item1,oldFolder));
+            // Snapshot after the await, so a failed save cannot undo unrelated edits made during migration.
             var previous=core.Settings.Copy();
-            bool changed=!string.Equals(core.Settings.Folder,data.Item1,StringComparison.OrdinalIgnoreCase) || core.Settings.Release!=data.Item2;
-            if(changed)await Task.Run(()=>FlowsealPreferences.Apply(core.Home,data.Item1));
             core.Settings.Folder=data.Item1;core.Settings.Release=data.Item2;
             if(!string.IsNullOrEmpty(core.Settings.Strategy)){
                 try{core.ResolveStrategy();}catch(InvalidOperationException){core.Settings.Strategy="";changed=true;}catch(FileNotFoundException){core.Settings.Strategy="";changed=true;}
@@ -160,7 +208,7 @@ partial class Program {
                 core.Log("Flowseal обновлён до "+data.Item2);
             }
             syncStatus="Установлена версия "+data.Item2;
-        }catch(Exception e){syncStatus="Не удалось обновить Flowseal: "+e.GetBaseException().Message;core.Log("[Ошибка] "+syncStatus);}
+        }catch(Exception e){syncStatus="Не удалось обновить Flowseal: "+e.Message;core.Log("[Ошибка] "+syncStatus);}
         finally{syncing=false;if(page==1||page==6)Navigate(page);Refresh();}
     }
 }

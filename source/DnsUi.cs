@@ -16,6 +16,7 @@ partial class Program {
     Action refreshDnsPage;
 
     bool serviceLookup;
+    bool CanChangeDns {get{return !dnsWorking&&!dnsReading&&!serviceLookup&&!busy&&trialCancellation==null&&dnsReadError==null;}}
     string lookupNote;
     void DnsPage() {
         var settings=new StackPanel();var right=new StackPanel();Pair(Panel,settings,right);
@@ -37,20 +38,26 @@ partial class Program {
         var progress=Txt(tests,"",15,false,"Muted");
         var list=new StackPanel();tests.Children.Add(list);
         bool updating=false;
+        Button apply=null;
+        refreshKit=delegate{
+            var selected=SelectedDnsAdapter();
+            bool ready=CanChangeDns&&selected!=null&&selected.ReadError==null;
+            select.IsEnabled=ready&&(selected.HasIpv4||selected.HasIpv6);
+            restore.IsEnabled=ready&&DnsSystem.HasBackup(core.Home,selected.Id);
+            if(apply!=null)apply.IsEnabled=ready;
+        };
 
         refreshDnsPage=()=>{
             var selected=SelectedDnsAdapter();
-            if(!ReferenceEquals(adapters.ItemsSource,dnsAdapters)){
+            if(!ReferenceEquals(adapters.ItemsSource,dnsAdapters)||adapters.SelectedItem!=selected){
                 updating=true;
                 adapters.ItemsSource=dnsAdapters;
                 adapters.SelectedItem=selected;
                 updating=false;
             }
+            adapters.ToolTip=selected==null?null:selected.Name;
             adapters.IsEnabled=!dnsWorking&&!dnsReading&&dnsAdapters.Length>0;
-            select.IsEnabled=adapters.IsEnabled&&selected!=null&&(selected.HasIpv4||selected.HasIpv6);
-            restore.IsEnabled=adapters.IsEnabled&&selected!=null&&DnsSystem.HasBackup(core.Home,selected.Id);
             check.IsEnabled=!dnsWorking&&!serviceLookup;
-            select.IsEnabled &= !serviceLookup;restore.IsEnabled &= !serviceLookup;
             progress.Text=lookupNote??"";
             check.Content=serviceLookup?"Проверяем…":"Проверить сервисы";
             current.Children.Clear();
@@ -63,7 +70,11 @@ partial class Program {
                     Txt(current,(six?"  IPv6":"  IPv4")+"        Не назначено",16,false,"Muted").Margin=new Thickness(0,9,0,9);
             }
             preview.Children.Clear();
-            if(proposal!=null&&(selected==null||DnsSnapshot(selected)!=proposalSnapshot))proposal=null;
+            apply=null;
+            if(proposal!=null&&(selected==null||selected.ReadError!=null||DnsSnapshot(selected)!=proposalSnapshot)){
+                proposal=null;
+                dnsMessage="Параметры адаптера изменились. Повторите подбор DNS.";
+            }
             actions.Visibility=proposal==null?Visibility.Visible:Visibility.Collapsed;
             if(proposal!=null){
                 Txt(preview,"Предлагается для "+selected.Name+" · "+proposal.Name,18,true).Margin=new Thickness(0,12,0,6);
@@ -72,10 +83,11 @@ partial class Program {
                     Txt(preview,(six?"IPv6    ":"IPv4    ")+((six?selected.HasIpv6:selected.HasIpv4)?string.Join("   ·   ",addresses):"Без изменений"),16);
                 }
                 var confirm=Flow(preview);confirm.Margin=new Thickness(0,12,0,10);
-                Btn(confirm,"Применить DNS",true).Click+=async delegate{await ConfirmDns();};
+                apply=Btn(confirm,"Применить DNS",true);
+                apply.Click+=async delegate{await ConfirmDns();};
                 Btn(confirm,"Отмена").Click+=delegate{proposal=null;dnsMessage="Изменения отменены.";NotifyDnsPage();};
             }
-            if(dnsReadError!=null||selected!=null&&selected.ReadError!=null)select.IsEnabled=restore.IsEnabled=false;
+            refreshKit();
             operation.Text=dnsMessage??"Изменения применяются только после подтверждения. Исходные параметры можно восстановить.";
             list.Children.Clear();
             if(dnsAccess!=null){
@@ -115,7 +127,7 @@ partial class Program {
         parent.Children.Add(border);
     }
     DnsAdapterInfo SelectedDnsAdapter() {
-        return dnsAdapters.FirstOrDefault(adapter=>adapter.Id==dnsAdapterId)??dnsAdapters.FirstOrDefault();
+        return dnsAdapters.FirstOrDefault(adapter=>adapter.Id==dnsAdapterId);
     }
 
     void NotifyDnsPage() {

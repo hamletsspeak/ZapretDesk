@@ -77,7 +77,8 @@ partial class Program {
         Txt(l,"Доменное имя",16).Margin=new Thickness(0,21,0,8);
         var inputs=new DockPanel();l.Children.Add(inputs);
         var go=Btn(inputs,"Найти адреса",true);go.Margin=new Thickness(10,0,0,0);DockPanel.SetDock(go,Dock.Right);
-        var field=Input(inputs,domain,"Доменное имя");field.Tag="Например, example.com";
+        var field=Input(inputs,domain,"Доменное имя");
+        field.SizeChanged+=delegate{field.Tag=field.ActualWidth<220?"example.com":"Например, example.com";};
         var output=new StackPanel{Margin=new Thickness(0,24,0,0)};l.Children.Add(output);
         Action render=()=>{
             go.IsEnabled=!looking&&!string.IsNullOrWhiteSpace(domain);go.Content=looking?"Ищем…":"Найти адреса";
@@ -107,7 +108,7 @@ partial class Program {
         var box=Box(r,"folder","Файлы и Flowseal");
         foreach(bool logs in new[]{true,false}){
             var row=Line(box,56);var arrow=Txt(row,"↗",21,false,"Good");DockPanel.SetDock(arrow,Dock.Right);
-            var b=Btn(row,logs?"Открыть папку журнала":"Менеджер Flowseal");b.HorizontalAlignment=HorizontalAlignment.Stretch;
+            var b=Btn(row,logs?"Открыть папку журнала":"Служба Flowseal");b.HorizontalAlignment=HorizontalAlignment.Stretch;
             b.HorizontalContentAlignment=HorizontalAlignment.Left;b.BorderThickness=new Thickness(0);b.Padding=new Thickness(0);
             var error=Txt(box,"",15,false,"Warn");error.Visibility=Visibility.Collapsed;
             b.Click+=delegate{
@@ -118,17 +119,14 @@ partial class Program {
         }
     }
     void OpenManager(){
-        if(busy||syncing||trialCancellation!=null)throw new InvalidOperationException("Дождитесь завершения операции.");
-        string path=Path.Combine(core.Settings.Folder,"service.bat");
-        if(string.IsNullOrEmpty(core.Settings.Folder)||!File.Exists(path))throw new FileNotFoundException("Сначала обновите библиотеку Flowseal.");
-        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path){WorkingDirectory=core.Settings.Folder,UseShellExecute=true});
+        Navigate(4);
+        Refresh();
     }
     void Catalog(){
         string[] files;
         try{files=CatalogProfiles().OrderBy(f=>System.Text.RegularExpressions.Regex.Replace(f,@"\d+",m=>m.Value.PadLeft(10,'0')),StringComparer.OrdinalIgnoreCase).ToArray();}
         catch(Exception ex){Txt(Panel,ex.Message);return;}
-        if(chosen==null&&files.Contains(core.Settings.Strategy))chosen=core.Settings.Strategy;
-        if(!files.Contains(chosen))chosen=null;
+        chosen=files.FirstOrDefault(f=>string.Equals(f,chosen??core.Settings.Strategy,StringComparison.OrdinalIgnoreCase));
         var bar=Find<WrapPanel>("Secondary");
         Txt(bar,"Flowseal "+(core.Settings.Release??"—"),15,false,"Muted").Margin=new Thickness(0,0,18,0);
         var more=Btn(bar,"Действия каталога  ▾");more.Margin=new Thickness(0);
@@ -159,13 +157,39 @@ partial class Program {
         var controls=Flow(r);controls.Margin=new Thickness(0,12,0,6);
         var launch=Btn(controls,"▶  Запустить",true);var test=Btn(controls,"Тест стратегии");var cancel=Btn(controls,"Отменить");
         var info=Caption("",16);
-        var testHint=Txt(r,"При тесте Zapret Desk временно остановит работающую службу и запустит её снова. Сторонний обход остановите в его приложении.",16,false,"Muted");
+        var testHint=Txt(r,"",16,false,"Muted");
         testHint.Margin=new Thickness(0,3,0,8);
         r.Children.Add(info);
+        string activeFile=null;
+        Action updateControls=()=>{
+            var state=connectionState;
+            bool running=state!=null&&state.EngineRunning;
+            bool blocked=running&&(state.HasExternal||state.HasService);
+            bool canPause=blocked&&!state.HasExternal&&state.Service.CanStop&&!state.Service.Disabled;
+            bool locked=busy||trialCancellation!=null||syncing||launching;
+            working.SetResourceReference(TextBlock.ForegroundProperty,running?"Good":"Muted");
+            working.Text=state==null?"Состояние WinWS неизвестно":!running?"Нет активной стратегии":
+                state.OwnerText+" · "+(string.IsNullOrEmpty(state.Profile)?"Профиль не определён":Path.GetFileNameWithoutExtension(state.Profile));
+            testHint.Text=state==null?"Дождитесь проверки состояния WinWS.":
+                canPause?"На время теста Zapret Desk остановит службу и затем запустит её снова. Для ручного запуска остановите службу.":
+                blocked?"Перед запуском или тестом остановите "+(state.HasExternal?"внешний процесс WinWS.":"службу Windows."):
+                running?"На время теста Zapret Desk остановит работающий профиль.":"";
+            launch.IsEnabled=chosen!=null&&state!=null&&!locked&&!blocked;
+            bool canTest=state!=null&&!locked&&(!blocked||canPause);
+            test.IsEnabled=chosen!=null&&canTest;
+            all.IsEnabled=auto.IsEnabled=files.Length>0&&canTest;
+            prefs.IsEnabled=files.Length>0&&!locked;
+        };
+        Func<string> currentFile=()=>{
+            var state=connectionState;
+            if(state==null||!state.EngineRunning||string.IsNullOrEmpty(state.Profile))return null;
+            var version=state.HasService?state.Service.Version:runningStrategy==null?null:runningStrategy.Version;
+            return version!=null&&version==core.Settings.Release?state.Profile:null;
+        };
         Action draw=null;
         draw=()=>{
             bool locked=busy||trialCancellation!=null||syncing||launching;
-            var favorites=core.Settings.Favorites??new string[0];
+            var favorites=new System.Collections.Generic.HashSet<string>(core.Settings.Favorites??new string[0],StringComparer.OrdinalIgnoreCase);
             var selection=(Border)lcd.Parent;
             var head=(DockPanel)lcd.Children[0];var kicker=(TextBlock)head.Children[1];
             bool empty=chosen==null;
@@ -179,14 +203,13 @@ partial class Program {
             if(empty){kicker.Visibility=Visibility.Visible;kicker.Text="КАТАЛОГ FLOWSEAL";kicker.Foreground=(Brush)w.Resources["Muted"];}
             else kicker.Text="ВЫБРАННАЯ СТРАТЕГИЯ";
             name.FontSize=empty?19:27;name.Text=empty?"Выберите стратегию в списке":Path.GetFileNameWithoutExtension(chosen);
-            working.SetResourceReference(TextBlock.ForegroundProperty,runningStrategy!=null&&runningStrategy.IsRunning?"Good":"Muted");
-            working.Text=runningStrategy!=null&&runningStrategy.IsRunning?"Работает · "+Path.GetFileNameWithoutExtension(runningStrategy.File):lit?"WinWS работает · профиль не определён":"Нет активной стратегии Zapret Desk";
-            launch.IsEnabled=test.IsEnabled=chosen!=null&&!locked;
+            activeFile=currentFile();
+            updateControls();
             launch.Content=launching?"Запускаем…":"▶  Запустить";
             test.Content=trialCancellation!=null?"Тестируем…":"Тест стратегии";
             cancel.Visibility=trialCancellation!=null&&!fullTrialActive?Visibility.Visible:Visibility.Collapsed;
-            all.IsEnabled=auto.IsEnabled=files.Length>0&&!locked;prefs.IsEnabled=!locked;
             info.Text=syncing?syncStatus:trialStatus??(files.Length==0?syncStatus:"");
+            info.ToolTip=null;
             StrategyResult result;
             if(!launching&&chosen!=null&&trialFolder==core.Settings.Folder&&trialResults.TryGetValue(chosen,out result)&&!locked){
                 var detail=name.Text+" · "+(result.Error??result.Summary);
@@ -199,26 +222,25 @@ partial class Program {
             orderByResults.IsEnabled=canRank;
             bool ranked=canRank&&catalogOrder==CatalogOrder.Results&&!(fullTrialActive&&trialCancellation!=null);
             sort.Content=ranked?"По результату  ▾":catalogOrder==CatalogOrder.ReverseName?"Я → А  ▾":"А → Я  ▾";
-            var matches=files.Where(f=>Path.GetFileNameWithoutExtension(f).IndexOf(strategyQuery,StringComparison.OrdinalIgnoreCase)>=0&&(!favoritesOnly||favorites.Contains(f))).ToArray();
             var rankedFiles=ranked?OrderCatalogByResult(files):null;
-            if(ranked)matches=rankedFiles.Where(matches.Contains).ToArray();
-            else if(catalogOrder==CatalogOrder.ReverseName)Array.Reverse(matches);
+            var matches=(rankedFiles??files).Where(f=>Path.GetFileNameWithoutExtension(f).IndexOf(strategyQuery,StringComparison.OrdinalIgnoreCase)>=0&&(!favoritesOnly||favorites.Contains(f))).ToArray();
+            if(!ranked&&catalogOrder==CatalogOrder.ReverseName)Array.Reverse(matches);
             refreshJournal();
             count.Text="Каталог  "+files.Length;shown.Text="Найдено "+matches.Length+" из "+files.Length;
             list.Children.Clear();
             foreach(string file in matches){
                 var line=Line(list,44);bool active=chosen==file;
-                if(active){line.Background=(Brush)w.Resources["Active"];var frame=(Border)line.Parent;frame.BorderThickness=new Thickness(3,0,0,1);frame.SetResourceReference(Border.BorderBrushProperty,"Link");}
+                if(active){line.SetResourceReference(System.Windows.Controls.Panel.BackgroundProperty,"Active");var frame=(Border)line.Parent;frame.BorderThickness=new Thickness(3,0,0,1);frame.SetResourceReference(Border.BorderBrushProperty,"Link");}
                 var star=Btn(line,favorites.Contains(file)?"★":"☆");DockPanel.SetDock(star,Dock.Right);
                 star.FontSize=21;star.Padding=new Thickness(7,0,7,0);star.BorderThickness=new Thickness(0);
                 AutomationProperties.SetName(star,(favorites.Contains(file)?"Убрать из избранного ":"В избранное ")+file);
-                star.Click+=delegate{UpdateOptions(()=>core.Settings.Favorites=(favorites.Contains(file)?favorites.Where(x=>x!=file):favorites.Concat(new[]{file})).ToArray(),draw);};
+                star.Click+=delegate{UpdateOptions(()=>core.Settings.Favorites=(favorites.Contains(file)?favorites.Where(x=>!string.Equals(x,file,StringComparison.OrdinalIgnoreCase)):favorites.Concat(new[]{file})).ToArray(),draw);};
                 result=null;
                 if(currentResults)trialResults.TryGetValue(file,out result);
                 var pick=Btn(line,"");
                 var label=new StackPanel();
                 var prefix=ranked&&result!=null?(Array.IndexOf(rankedFiles,file)+1).ToString("00")+"  ·  ":"";
-                Txt(label,prefix+Path.GetFileNameWithoutExtension(file)+(runningStrategy!=null&&runningStrategy.File==file&&runningStrategy.IsRunning?"   ·   Работает":""),16,true);
+                Txt(label,prefix+Path.GetFileNameWithoutExtension(file)+(string.Equals(activeFile,file,StringComparison.OrdinalIgnoreCase)?"   ·   Работает":""),16,true);
                 if(result!=null)Txt(label,result.Summary,13,false,result.Error==null?"Muted":"Warn");
                 else if(ranked)Txt(label,"Без результата",13,false,"Muted");
                 pick.Content=label;pick.BorderThickness=new Thickness(0);
@@ -248,6 +270,7 @@ partial class Program {
             try{await LaunchManaged();}catch(Exception ex){trialStatus=ex.GetBaseException().Message;core.Log("[Ошибка] "+trialStatus);}
             finally{launching=false;if(refreshTrialPanel!=null)refreshTrialPanel();}
         };
+        serviceSnapshotChanged=delegate{if(currentFile()!=activeFile)draw();else updateControls();};
         refreshTrialPanel=draw;draw();
     }
     Action BuildTrialJournal(Panel parent){
@@ -335,6 +358,7 @@ partial class Program {
         var head=Line(Panel,64);head.Margin=new Thickness(0,7,0,0);
         var active=Btn(head,"Проверить активный обход");DockPanel.SetDock(active,Dock.Right);
         Txt(head,"Текущая конфигурация",22,true);
+        head.SizeChanged+=delegate{DockPanel.SetDock(active,head.ActualWidth<560?Dock.Bottom:Dock.Right);};
         var cells=new TextBlock[4];
         string[] labels={"Движок WinWS","Служба Windows","Виртуальный интерфейс","DNS-серверы"};
         for(int i=0;i<4;i++){
@@ -362,8 +386,9 @@ partial class Program {
             copy.IsEnabled=details.IsEnabled=!healthBusy&&lastHealthReport!=null;
             if(healthBusy){content.Visibility=Visibility.Collapsed;details.Content="Открыть отчёт";}content.Text=lastHealthReport??"";
             manage.IsEnabled=!busy&&trialCancellation==null;
-            manage.Visibility=runningStrategy!=null||observedBypass.Length==0?Visibility.Visible:Visibility.Collapsed;
-            manage.Content=runningStrategy==null?"Автоподключение":"Остановить профиль";
+            bool managed=connectionState!=null&&connectionState.HasManaged;
+            manage.Visibility=managed||observedBypass.Length==0?Visibility.Visible:Visibility.Collapsed;
+            manage.Content=managed?"Остановить профиль":"Автоподключение";
             active.IsEnabled=!checking&&!busy&&trialCancellation==null;
             active.Content=checking?"Проверяем…":"Проверить активный обход";
             if(reading)return;reading=true;
@@ -374,7 +399,7 @@ partial class Program {
                     Reading(Status),Reading(()=>{var n=NetworkContext.Read();return n.VpnActive?"◇   VPN / TUN активен":n.TunnelPossible?"◇   Возможен VPN / TUN":"Не обнаружен";}),Reading(()=>core.Dns())});
                 for(int i=0;i<4;i++){
                     cells[i].Text=data[i]=="Активна"?"✓   Активна":data[i];
-                    if(data[i].StartsWith("◇"))cells[i].Foreground=Brush(core.Settings.Light?"#855200":"#F4BE65");
+                    if(data[i].StartsWith("◇"))cells[i].SetResourceReference(TextBlock.ForegroundProperty,"Caution");
                     else cells[i].SetResourceReference(TextBlock.ForegroundProperty,cells[i].Text.StartsWith("✓")?"Good":"Ink");
                 }
             }finally{reading=false;}
@@ -392,6 +417,10 @@ partial class Program {
         tools.SizeChanged+=delegate{export.Margin=new Thickness(Math.Max(0,tools.ActualWidth-search.ActualWidth-filter.ActualWidth-open.ActualWidth-export.ActualWidth-66),0,9,0);};
         var feedback=Txt(Panel,"",15,false,"Muted");
         var table=new StackPanel();
+        var headers=new System.Collections.Generic.List<Border>();
+        table.SizeChanged+=delegate{
+            foreach(var header in headers)header.Visibility=table.ActualWidth<560?Visibility.Collapsed:Visibility.Visible;
+        };
         var history=new ScrollViewer{Content=table,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
         Panel.Children.Add(history);
         Action fit=()=>history.Height=Math.Max(140,Find<ScrollViewer>("ContentScroll").ActualHeight-80-Find<Grid>("PageHead").ActualHeight-tools.ActualHeight-feedback.ActualHeight);
@@ -400,22 +429,24 @@ partial class Program {
         history.Loaded+=delegate{viewport.SizeChanged+=resizeHistory;fit();};
         history.Unloaded+=delegate{viewport.SizeChanged-=resizeHistory;};
         history.SizeChanged+=delegate{fit();};tools.SizeChanged+=delegate{fit();};feedback.SizeChanged+=delegate{fit();};fit();
-        Func<string,bool> error=x=>x.Substring(Math.Max(0,x.IndexOf("   ",StringComparison.Ordinal)+3)).StartsWith("[Ошибка]",StringComparison.OrdinalIgnoreCase);
-        Func<string[]> visible=()=>core.Events.Take(100).Where(x=>(!errorsOnly||error(x))&&x.IndexOf(journalQuery,StringComparison.OrdinalIgnoreCase)>=0).ToArray();
+        Func<string,bool> error=x=>DeskCore.EventMessage(x).StartsWith("[Ошибка]",StringComparison.OrdinalIgnoreCase);
+        Func<string,bool> match=x=>(!errorsOnly||error(x))&&x.IndexOf(journalQuery,StringComparison.OrdinalIgnoreCase)>=0;
         string[] previousLines=null;
+        int previousCount=-1;
         var cache=new System.Collections.Generic.Dictionary<string,DockPanel>();
         Action draw=null;
         draw=()=>{
-            var indices=Enumerable.Range(0,Math.Min(100,core.Events.Count)).Where(k=>(!errorsOnly||error(core.Events[k]))&&core.Events[k].IndexOf(journalQuery,StringComparison.OrdinalIgnoreCase)>=0).ToArray();
+            var indices=Enumerable.Range(0,Math.Min(100,core.Events.Count)).Where(k=>match(core.Events[k])).ToArray();
             var lines=indices.Select(k=>core.Events[k]).ToArray();
-            if(previousLines!=null&&previousLines.SequenceEqual(lines))return;
+            if(previousLines!=null&&previousCount==core.Events.Count&&previousLines.SequenceEqual(lines))return;
+            previousCount=core.Events.Count;
             var scroll=history;double offset=scroll.VerticalOffset;
             var anchor=table.Children.OfType<Border>().FirstOrDefault(x=>x.TranslatePoint(new Point(),scroll).Y>=0);
             double y=anchor==null?0:anchor.TranslatePoint(new Point(),scroll).Y;
-            previousLines=lines;table.Children.Clear();string last=null;
+            previousLines=lines;table.Children.Clear();headers.Clear();string last=null;
             var used=new System.Collections.Generic.Dictionary<string,DockPanel>();
             for(int i=0;i<lines.Length;i++){
-                string line=lines[i];bool valid=line.Length>=17&&line[5]==' '&&line[8]==':';
+                string line=lines[i];bool valid=DeskCore.HasEventTime(line);
                 string date=valid?line.Substring(0,5):"Без даты";
                 if(last!=date){
                     DateTime stamp;string title=date;
@@ -423,14 +454,17 @@ partial class Program {
                         if(stamp>DateTime.Today)stamp=stamp.AddYears(-1);
                         title=stamp.ToString("d MMMM yyyy",new System.Globalization.CultureInfo("ru-RU"));
                     }
-                    var group=Line(table,55);if(i==0){var total=Txt(group,lines.Length+" из "+core.Events.Count+" событий",15,false,"Muted");DockPanel.SetDock(total,Dock.Right);}
+                    var group=Line(table,55);if(i==0){var total=Txt(group,lines.Length+" из "+core.Events.Count,15,false,"Muted");DockPanel.SetDock(total,Dock.Right);}
                     Txt(group,title,21,true);last=date;
                     var header=Line(table,36);header.SetResourceReference(System.Windows.Controls.Panel.BackgroundProperty,"Inset");
                     Txt(header,"Время",15).Width=140;Txt(header,"Уровень",15).Width=110;Txt(header,"Событие",15);
+                    var frame=(Border)header.Parent;
+                    headers.Add(frame);
+                    frame.Visibility=table.ActualWidth<560?Visibility.Collapsed:Visibility.Visible;
                 }
                 int first=i;
                 DateTime stamp1,stamp2;
-                while(valid&&i+1<lines.Length&&lines[i+1].Length>=17&&lines[i+1].Substring(0,5)==date&&
+                while(valid&&i+1<lines.Length&&DeskCore.HasEventTime(lines[i+1])&&lines[i+1].Substring(0,5)==date&&
                     lines[i+1].Substring(14)==line.Substring(14)&&error(lines[i+1])==error(line)&&
                     indices[i+1]==indices[i]+1&&
                     DateTime.TryParse(line.Substring(6,8),out stamp1)&&DateTime.TryParse(lines[i+1].Substring(6,8),out stamp2)&&
@@ -440,16 +474,19 @@ partial class Program {
                 if(cache.TryGetValue(id,out row))table.Children.Add((Border)row.Parent);
                 else{
                     row=Line(table,42);
+                    var metadata=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
+                    row.Children.Add(metadata);
+                    row.SizeChanged+=delegate{DockPanel.SetDock(metadata,row.ActualWidth<542?Dock.Top:Dock.Left);};
                     if(i>first){
-                        var timeline=new StackPanel{Width=140};row.Children.Add(timeline);
+                        var timeline=new StackPanel{Width=140};metadata.Children.Add(timeline);
                         var toggle=Btn(timeline,"▸  ×"+(i-first+1));toggle.Padding=new Thickness(5,0,5,0);toggle.MinHeight=28;
                         Txt(timeline,lines[i].Substring(6,8)+" – "+line.Substring(6,8),13,false,"Muted");
                         var times=Txt(timeline,string.Join("\n",lines.Skip(first).Take(i-first+1).Select(x=>x.Substring(6,8))),14);
                         times.Visibility=Visibility.Collapsed;var amount=i-first+1;
                         toggle.Click+=delegate{bool show=times.Visibility!=Visibility.Visible;times.Visibility=show?Visibility.Visible:Visibility.Collapsed;toggle.Content=(show?"▾":"▸")+"  ×"+amount;};
-                    }else Txt(row,valid?line.Substring(6,8):"—",16).Width=140;
-                    Txt(row,error(line)?"■  Ошибка":"▪  Инфо",15,false,error(line)?"Warn":"Muted").Width=110;
-                    var msg=Input(row,valid?line.Substring(14).TrimStart():line,"Сообщение");
+                    }else Txt(metadata,valid?line.Substring(6,8):"—",16).Width=140;
+                    Txt(metadata,error(line)?"■  Ошибка":"▪  Инфо",15,false,error(line)?"Warn":"Muted").Width=110;
+                    var msg=Input(row,DeskCore.EventMessage(line),"Сообщение");
                     msg.IsReadOnly=true;msg.BorderThickness=new Thickness(0);msg.Background=Brushes.Transparent;
                     msg.TextWrapping=TextWrapping.Wrap;msg.Padding=new Thickness(0,4,0,4);
                 }
@@ -464,7 +501,7 @@ partial class Program {
         };
         search.TextChanged+=delegate{journalQuery=search.Text;draw();};filter.Click+=delegate{errorsOnly=filter.IsChecked==true;draw();};
         export.Click+=async delegate{
-            var lines=visible();var save=new SaveFileDialog{FileName="ZapretDesk.log",Filter="Журнал событий|*.log",Title="Экспорт отфильтрованных событий · "+lines.Length};
+            var lines=core.Events.Take(100).Where(match).ToArray();var save=new SaveFileDialog{FileName="ZapretDesk.log",Filter="Журнал событий|*.log",Title="Экспорт отфильтрованных событий · "+lines.Length};
             try{if(save.ShowDialog(w)!=true)return;export.IsEnabled=false;string path=save.FileName;
                 await Task.Run(()=>File.WriteAllLines(path,lines));feedback.Text="Сохранено событий: "+lines.Length;}
             catch(Exception ex){feedback.Text=ex.Message;}finally{export.IsEnabled=true;if(page==7)export.Focus();}
@@ -485,18 +522,19 @@ partial class Program {
         var recoveryHint=Txt(recovery,"",16,false,"Muted");
         var recoveryActions=Flow(recovery);
         recoveryActions.Margin=new Thickness(0,8,0,0);
-        var manager=Btn(recoveryActions,"Менеджер Flowseal ↗",true);
+        var deploy=Btn(recoveryActions,"Установить службу",true);
         var updates=Btn(recoveryActions,"Обновления ›",false,"nav6");
-        var managerError=Txt(recovery,"",15,false,"Warn");
-        manager.Click+=delegate{
-            managerError.Text="";
-            try{OpenManager();}
-            catch(Exception error){managerError.Text=error.GetBaseException().Message;}
+        var versionInfo=Txt(recovery,"",15,false,"Muted");
+        hero.SizeChanged+=delegate{
+            bool stacked=hero.ActualWidth<760;
+            DockPanel.SetDock(actions,stacked?Dock.Bottom:Dock.Right);
+            actions.Margin=stacked?new Thickness(0,10,0,0):new Thickness(0);
+            state.FontSize=hero.ActualWidth<520?26:36;
         };
-        hero.SizeChanged+=delegate{DockPanel.SetDock(actions,hero.ActualWidth<800?Dock.Bottom:Dock.Right);};
         var heading=Line(Panel,72);heading.Margin=new Thickness(0,10,0,0);
         var services=Btn(heading,"Открыть службы Windows ↗");services.BorderThickness=new Thickness(0);DockPanel.SetDock(services,Dock.Right);
         Txt(heading,"Параметры службы",23,true);
+        heading.SizeChanged+=delegate{DockPanel.SetDock(services,heading.ActualWidth<560?Dock.Bottom:Dock.Right);};
         var info=Txt(Panel,serviceError??"",16,false,"Warn");
         services.Click+=delegate{try{Open("services.msc");}catch(Exception ex){info.Text=ex.Message;}};
         var names=new StackPanel();Txt(names,"Системное имя",17,true);Txt(names,"Имя зарегистрированной службы Windows.",15,false,"Muted");
@@ -506,33 +544,66 @@ partial class Program {
         var mode=new StackPanel();Txt(mode,"Тип запуска",17,true);var modeHint=Txt(mode,"Читаем параметры Windows…",15,false,"Muted");
         var options=new WrapPanel();var automatic=Btn(options,"Автоматически");var manual=Btn(options,"Вручную");
         var typeRow=Pair(Panel,mode,options,42,58);typeRow.MinHeight=88;mode.VerticalAlignment=options.VerticalAlignment=VerticalAlignment.Center;
-        string status="",startup="";bool reading=false;
+        string startup="";
         Action draw=()=>{
-            bool running=status=="Активна",stopped=status=="Остановлена";
-            bool locked=busy||trialCancellation!=null||servicePending!=null;
-            bool missing=status=="Недоступна"&&startup=="Служба не установлена";
-            state.Text=servicePending??(status==""?"Проверяем…":missing?"Служба не найдена":status);
-            recovery.Visibility=missing?Visibility.Visible:Visibility.Collapsed;
-            bool managerReady=!string.IsNullOrEmpty(core.Settings.Folder)&&File.Exists(Path.Combine(core.Settings.Folder,"service.bat"));
-            manager.Visibility=managerReady?Visibility.Visible:Visibility.Collapsed;
-            updates.Visibility=managerReady?Visibility.Collapsed:Visibility.Visible;
-            recoveryHint.Text="Если служба установлена под другим именем, укажите её системное имя ниже. "+
-                (managerReady?"Для настройки новой службы откройте менеджер Flowseal.":"Для настройки новой службы сначала загрузите Flowseal.");
-            manager.IsEnabled=!locked&&!syncing;
-            surface.Background=(Brush)w.Resources["Surface"];badge.Background=running?Brush("#BFE785"):(Brush)w.Resources["Inset"];
-            foreach(var t in new[]{label,state,identity})t.Foreground=running?Brush("#182015"):(Brush)w.Resources["Ink"];
+            var snapshot=connectionState;
+            var service=snapshot==null?null:snapshot.Service;
+            if(service!=null && service.Name!=core.Settings.Service)service=null;
+            bool running=service!=null && service.State==System.ServiceProcess.ServiceControllerStatus.Running;
+            bool missing=service!=null && service.Kind==ServiceKind.Missing;
+            bool external=service!=null && service.Kind==ServiceKind.External;
+            bool verified=service!=null && service.Kind==ServiceKind.Verified;
+            bool locked=busy||syncing||trialCancellation!=null||servicePending!=null;
+            bool catalogReady=ProtectedFlowseal.ValidVersion(core.Settings.Release)&&Directory.Exists(core.Settings.Folder);
+            string profile=chosen??core.Settings.Strategy;
+            bool selected=catalogReady&&WinwsProfile.ValidName(profile)&&File.Exists(Path.Combine(core.Settings.Folder,profile));
+            state.Text=servicePending??(service==null?"Проверяем…":service.StatusText);
+            startup=service==null?"":service.StartupText??"";
+            deploy.Visibility=missing||external||verified?Visibility.Visible:Visibility.Collapsed;
+            deploy.Content=missing?"Установить службу":external?"Взять под управление":"Применить к службе";
+            deploy.IsEnabled=selected&&!locked&&service!=null&&snapshot.CanDeploy;
+            updates.Visibility=catalogReady?Visibility.Collapsed:Visibility.Visible;
+            recoveryHint.Text=missing?"Установка запустит службу с выбранной стратегией.":
+                external?"Служба установлена отдельно. Для управления можно применить проверенный пакет Desk.":
+                verified?"Профиль и настройки каталога вступают в силу после применения к службе.":
+                service==null?"":service.Error??"";
+            if(deploy.Visibility==Visibility.Visible&&!selected)
+                recoveryHint.Text=catalogReady?"Выберите стратегию в каталоге Flowseal.":"Загрузите каталог Flowseal в разделе «Обновления».";
+            if(missing&&snapshot.EngineRunning)
+                recoveryHint.Text="Перед установкой службы остановите работающий WinWS.";
+            else if(external&&running)
+                recoveryHint.Text="Перед передачей под управление остановите внешнюю службу в «Службах Windows».";
+            else if(verified&&snapshot.HasExternal)
+                recoveryHint.Text="Обнаружен сторонний WinWS. Остановите его перед запуском или перезапуском службы.";
+            else if(verified&&running&&service.Disabled)
+                recoveryHint.Text="Для перезапуска или обновления сначала измените тип запуска службы.";
+            recoveryHint.Visibility=string.IsNullOrEmpty(recoveryHint.Text)?Visibility.Collapsed:Visibility.Visible;
+            versionInfo.Text="Каталог Flowseal · "+(core.Settings.Release??"—")+"    Служба · "+
+                (service==null||service.Version==null?"—":service.Version+" / "+Path.GetFileNameWithoutExtension(service.Profile));
+            if(service!=null&&!string.IsNullOrEmpty(service.Executable))versionInfo.Text+="\n"+service.Executable;
+            bool active=running&&(verified||external);
+            surface.Background=(Brush)w.Resources["Surface"];badge.Background=active?Brush("#BFE785"):(Brush)w.Resources["Inset"];
+            foreach(var t in new[]{label,state,identity})t.Foreground=active?Brush("#182015"):(Brush)w.Resources["Ink"];
             restart.Background=Brushes.Transparent;stop.SetResourceReference(Button.ForegroundProperty,"Ink");stop.SetResourceReference(Button.BorderBrushProperty,"InputEdge");
-            restart.Visibility=stop.Visibility=running?Visibility.Visible:Visibility.Collapsed;
-            start.Visibility=stopped?Visibility.Visible:Visibility.Collapsed;
-            actions.IsEnabled=options.IsEnabled=!locked&&(running||stopped);
-            var value=input.Text.Trim();save.IsEnabled=!locked&&value.Length>0&&value.Length<=80&&value.IndexOfAny(new[]{'/','\\'})<0&&value!=core.Settings.Service;
+            restart.Visibility=stop.Visibility=service!=null&&service.CanStop?Visibility.Visible:Visibility.Collapsed;
+            start.Visibility=service!=null&&service.CanStart?Visibility.Visible:Visibility.Collapsed;
+            start.Content=snapshot!=null&&snapshot.HasManaged?"Переключиться на службу":"▶   Запустить";
+            actions.IsEnabled=!locked;
+            start.IsEnabled=service!=null&&service.CanStart&&!snapshot.HasExternal;
+            restart.IsEnabled=service!=null&&service.CanStop&&!service.Disabled&&!snapshot.HasExternal;
+            options.IsEnabled=!locked&&service!=null&&service.CanChangeStartup;
+            var value=input.Text.Trim();save.IsEnabled=!locked&&ServiceDeployment.ValidName(value)&&value!=core.Settings.Service;
             input.IsEnabled=!locked;
             Selected(automatic,startup=="Автоматически");Selected(manual,startup=="Вручную");
             automatic.Content=startup=="Автоматически"?"✓  Автоматически":"Автоматически";
             manual.Content=startup=="Вручную"?"✓  Вручную":"Вручную";
             automatic.SetResourceReference(Button.BorderBrushProperty,startup=="Автоматически"?"Link":"Edge");
             manual.SetResourceReference(Button.BorderBrushProperty,startup=="Вручную"?"Link":"Edge");
-            modeHint.Text=startup=="Автоматически"||startup=="Вручную"?"":startup==""?"Читаем параметры Windows…":startup;modeHint.Visibility=modeHint.Text==""?Visibility.Collapsed:Visibility.Visible;
+            modeHint.Text=startup=="Автоматически"||startup=="Вручную"?"":service==null?"Читаем параметры Windows…":startup==""?service.StatusText:startup;modeHint.Visibility=modeHint.Text==""?Visibility.Collapsed:Visibility.Visible;
+        };
+        deploy.Click+=async delegate{
+            try{await RequestServiceDeployment();}
+            catch(Exception error){info.Text=serviceError=error.Message;core.Log("[Ошибка] "+serviceError);}
         };
         input.TextChanged+=delegate{serviceDraft=input.Text;draw();};
         save.Click+=delegate{string pending=input.Text.Trim();UpdateOptions(()=>core.Settings.Service=pending,()=>{serviceDraft=serviceError=null;Navigate(4);});};
@@ -544,12 +615,8 @@ partial class Program {
             catch(Exception ex){serviceError=ex.GetBaseException().Message;if(page==4)Navigate(4);}
             finally{if(page==4&&refreshKit!=null)refreshKit();}
         };
-        refreshKit=async ()=>{
-            draw();if(reading)return;reading=true;
-            try{var data=await Task.Run(()=>new[]{Reading(Status),Reading(()=>ServiceAutomation.ReadStartup(core.Settings.Service))});
-                status=data[0];startup=data[1];draw();}
-            finally{reading=false;}
-        };refreshKit();
+        serviceSnapshotChanged=delegate{draw();};
+        refreshKit=draw;draw();
     }
 }
 

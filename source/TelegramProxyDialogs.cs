@@ -10,7 +10,7 @@ partial class Program {
     Window TelegramDialog(string title,int width,int height) {
         var dialog=new Window {Owner=w,Title=title,Width=width,Height=height,ShowInTaskbar=false,
             WindowStartupLocation=WindowStartupLocation.CenterOwner,FontFamily=w.FontFamily,FontSize=14,
-            ResizeMode=ResizeMode.NoResize,Icon=w.Icon};
+            MinWidth=360,MinHeight=340,Icon=w.Icon};
         dialog.Resources.MergedDictionaries.Add(w.Resources);
         dialog.SetResourceReference(Window.BackgroundProperty,"Base");
         dialog.SetResourceReference(Window.ForegroundProperty,"Ink");
@@ -18,7 +18,8 @@ partial class Program {
     }
 
     CheckBox TelegramCheck(Panel target,string title,bool value) {
-        var check=new CheckBox {Content=title,IsChecked=value,Margin=new Thickness(0,0,0,10)};
+        var check=new CheckBox {Content=Caption(title,14),IsChecked=value,Margin=new Thickness(0,0,0,10)};
+        System.Windows.Automation.AutomationProperties.SetName(check,title);
         check.SetResourceReference(CheckBox.ForegroundProperty,"Ink");
         target.Children.Add(check);
         return check;
@@ -136,11 +137,15 @@ partial class Program {
         });
         var dialog=TelegramDialog("Диагностика TG WS Proxy",640,390);
         var panel=new StackPanel {Margin=new Thickness(22)};
-        dialog.Content=panel;
+        dialog.Content=new ScrollViewer {Content=panel,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
         panel.Children.Add(Caption("Диагностика TG WS Proxy",23,true));
         var detail=Note(panel,report);
         detail.TextWrapping=TextWrapping.Wrap;
-        Control(panel,"Скопировать отчёт").Click+=(s,e)=>Clipboard.SetText(report);
+        var copy=Control(panel,"Скопировать отчёт");
+        copy.Click+=(s,e)=>{
+            try {Clipboard.SetText(report);copy.Content="Скопировано";}
+            catch(System.Runtime.InteropServices.ExternalException){copy.Content="Буфер обмена занят. Повторить";}
+        };
         Control(panel,"Закрыть").IsCancel=true;
         dialog.ShowDialog();
     }

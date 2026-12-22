@@ -14,9 +14,7 @@ sealed partial class TrialJob : IDisposable {
     internal readonly int ProcessId;
     internal readonly string SecurityMode;
 
-    public TrialJob(string directory) : this(directory,Path.Combine(Environment.SystemDirectory,"cmd.exe"),"/d /c trial.cmd") {}
-
-    internal TrialJob(string directory,string executable,string arguments,bool limitedUser=false) {
+    internal TrialJob(string directory,string executable,string arguments,bool limitedUser=false,bool engine=false) {
         handle=CreateJobObject(IntPtr.Zero,null);
         if(handle.IsInvalid) throw new Win32Exception();
         try {
@@ -26,8 +24,8 @@ sealed partial class TrialJob : IDisposable {
             var commandLine=new StringBuilder("\""+executable+"\" "+arguments);
             var startup=new StartupInfo {Size=Marshal.SizeOf(typeof(StartupInfo))};
             ProcessInfo proc;
-            // Put the shell into the job before it can create the engine process.
-            proc=StartSuspended(executable,commandLine,directory,limitedUser,ref startup,out SecurityMode);
+            // Assign the child to the job before its first instruction.
+            proc=StartSuspended(executable,commandLine,directory,limitedUser,engine,ref startup,out SecurityMode);
             ProcessId=(int)proc.ProcessId;
             child=new SafeFileHandle(proc.Process,true);
             using(var thread=new SafeFileHandle(proc.Thread,true)) {
@@ -51,8 +49,21 @@ sealed partial class TrialJob : IDisposable {
     internal uint ExitCode {
         get {
             uint state;
-            return child!=null && !child.IsClosed && GetExitCodeProcess(child,out state)?state:0;
+            if(!GetExitCodeProcess(child,out state))throw new Win32Exception();
+            return state;
         }
+    }
+
+    internal void WaitForExit(uint timeout) {
+        uint result=WaitForSingleObject(child,timeout);
+        if(result==uint.MaxValue)throw new Win32Exception();
+        if(result!=0)throw new TimeoutException("Дочерний процесс не завершился вовремя.");
+    }
+
+    internal void StopAndWait() {
+        // Closing the job initiates termination. Keep the process handle until Windows confirms exit.
+        handle.Dispose();
+        WaitForExit(10000);
     }
 
     public void Dispose(){handle.Dispose();if(child!=null)child.Dispose();}
@@ -98,6 +109,8 @@ sealed partial class TrialJob : IDisposable {
     static extern uint ResumeThread(SafeFileHandle thread);
     [DllImport("kernel32.dll",SetLastError=true)]
     static extern bool TerminateProcess(SafeFileHandle process,uint result);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern uint WaitForSingleObject(SafeFileHandle process,uint milliseconds);
     [DllImport("kernel32.dll",SetLastError=true)]
     static extern bool GetExitCodeProcess(SafeFileHandle process,out uint result);
     [DllImport("kernel32.dll",SetLastError=true)]

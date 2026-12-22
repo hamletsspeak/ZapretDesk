@@ -6,8 +6,6 @@ using System.Linq;
 
 using System.Security.Principal;
 using System.ServiceProcess;
-using System.Text;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -68,43 +66,14 @@ static class StrategyTrials {
         } finally {foreach(var service in services) service.Dispose();}
     }
 
-    // Use the published engine arguments and settings readers, without running the setup and update commands.
-    internal static string MakeRunner(string profile) {
-        string raw=File.ReadAllText(profile);
-        var start=Regex.Match(raw,@"(?im)^\s*start[ \t]+""[^""\r\n]*""[ \t]+(?:/min[ \t]+)?(?<command>""%BIN%winws2?\.exe""[ \t]+[^\r\n]+)");
-        if(!start.Success)throw new InvalidDataException("Формат этой стратегии не поддерживается.");
-        string command=raw.Substring(start.Groups["command"].Index).Trim();
-        if(command.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries).Skip(1)
-            .Any(line=>!line.TrimStart().StartsWith("--",StringComparison.Ordinal) &&
-                !string.Equals(line.Trim(),"%YoutubeWSProfile% ^",StringComparison.OrdinalIgnoreCase)))
-            throw new InvalidDataException("В стратегии есть дополнительные команды запуска.");
-        string[] readers={"load_game_filter","load_youtube_ws","load_user_lists"};
-        var setup=readers.Where(reader=>Regex.IsMatch(raw,@"(?im)^\s*call[ \t]+service\.bat[ \t]+"+reader+@"\s*$"))
-            .Select(reader=>"call \"%~dp0service.bat\" "+reader);
-        return "@echo off\r\nsetlocal DisableDelayedExpansion\r\n"+string.Join("\r\n",setup)+
-            "\r\nset \"BIN=%~dp0bin\\\"\r\nset \"LISTS=%~dp0lists\\\"\r\nset \"LUA=%~dp0lua\\\"\r\ncd /d \"%BIN%\"\r\n"+command+"\r\n";
-    }
-
-    internal static void CopyFiles(string source,string target,CancellationToken cancel) {
-        Directory.CreateDirectory(target);
-        foreach(var file in Directory.EnumerateFiles(source)) {
-            cancel.ThrowIfCancellationRequested();
-            if((File.GetAttributes(file)&FileAttributes.ReparsePoint)==0)
-                File.Copy(file,Path.Combine(target,Path.GetFileName(file)));
-        }
-        foreach(var directory in Directory.EnumerateDirectories(source)) {
-            if((File.GetAttributes(directory)&FileAttributes.ReparsePoint)==0)
-                CopyFiles(directory,Path.Combine(target,Path.GetFileName(directory)),cancel);
-        }
-    }
-
-    internal static async Task Run(string root,string folder,string service,string[] files,string[] sites,
+    internal static async Task Run(string root,string folder,string version,string service,string[] files,string[] sites,
         Action<string,int,StrategyResult> report,CancellationToken cancel,Action checkNetwork=null) {
         RequireClear(service);
         if(!IsElevated())throw new InvalidOperationException("Для запуска WinWS откройте Zapret Desk от имени администратора.");
-        string scratch=Path.Combine(root,"trial-"+Guid.NewGuid().ToString("N"));
+        var package=await ProtectedFlowseal.Get(version,cancel).ConfigureAwait(false);
+        string scratch=ProtectedFlowseal.CreateStage("trial");
         try {
-            CopyFiles(folder,scratch,cancel);
+            WinwsProfile.PrepareSettings(package,root,folder,scratch);
             for(int i=0;i<files.Length;i++) {
                 cancel.ThrowIfCancellationRequested();
                 if(checkNetwork!=null)checkNetwork();
@@ -112,25 +81,13 @@ static class StrategyTrials {
                 string file=files[i];
                 report(file,i,null);
                 StrategyResult result;
-                try {result=await Measure(scratch,file,service,sites,cancel).ConfigureAwait(false);}
+                try {result=await Measure(package,scratch,file,service,sites,cancel).ConfigureAwait(false);}
                 catch(InvalidDataException ex){result=new StrategyResult(file,0,0,sites.Length,0,null,ex.Message);}
                 report(file,i+1,result);
                 if(checkNetwork!=null)checkNetwork();
 
             }
-        } finally {RemoveScratch(scratch);}
-    }
-
-    internal static void RemoveScratch(string path) {
-        try {if(Directory.Exists(path))Directory.Delete(path,true);}
-        catch(IOException){} catch(UnauthorizedAccessException){}
-    }
-
-    internal static void WriteRunner(string directory,string file) {
-        if(file!=Path.GetFileName(file)||!file.StartsWith("general",StringComparison.OrdinalIgnoreCase)||
-            !file.EndsWith(".bat",StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("Недопустимое имя стратегии.");
-        File.WriteAllText(Path.Combine(directory,"trial.cmd"),MakeRunner(Path.Combine(directory,file)),new UTF8Encoding(false));
+        } finally {ProtectedFlowseal.RemoveStage(scratch);}
     }
 
     internal static async Task WaitForEngine(TrialJob job,CancellationToken cancel) {
@@ -141,19 +98,19 @@ static class StrategyTrials {
         if(!Running(job))throw new InvalidDataException("WinWS не запустился.");
     }
 
-    static async Task<StrategyResult> Measure(string scratch,string file,string service,string[] sites,CancellationToken cancel) {
-        WriteRunner(scratch,file);
-        StrategyResult result;
-        using(var job=new TrialJob(scratch)) {
-            await WaitForEngine(job,cancel).ConfigureAwait(false);
-            await Task.Delay(350,cancel).ConfigureAwait(false);
-            RequireClear(service,job);
-            result=await Survey(file,sites,cancel).ConfigureAwait(false);
-            RequireClear(service,job);
-            if(!Running(job))return new StrategyResult(file,0,0,sites.Length,0,null,"WinWS завершился во время проверки.");
-                    }
-        await Task.Delay(650,cancel).ConfigureAwait(false);
-        return result;
+    static async Task<StrategyResult> Measure(ProtectedFlowseal package,string scratch,string file,string service,string[] sites,CancellationToken cancel) {
+        var profile=WinwsProfile.Load(package,scratch,file);
+        using(var job=new TrialJob(profile.WorkingDirectory,profile.Executable,profile.Arguments,engine:true)) {
+            try {
+                await WaitForEngine(job,cancel).ConfigureAwait(false);
+                await Task.Delay(350,cancel).ConfigureAwait(false);
+                RequireClear(service,job);
+                var result=await Survey(file,sites,cancel).ConfigureAwait(false);
+                RequireClear(service,job);
+                if(!Running(job))return new StrategyResult(file,0,0,sites.Length,0,null,"WinWS завершился во время проверки.");
+                return result;
+            } finally {job.StopAndWait();}
+        }
     }
 
     internal static bool Running(TrialJob job) {

@@ -2,72 +2,110 @@ using System;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Windows;
 
 partial class Program {
     PublicDnsProvider proposal;
     string proposalNetwork,proposalSnapshot;
-    static string DnsSnapshot(DnsAdapterInfo a){
+
+    static string HashDnsState(string text) {
         using(var sha=System.Security.Cryptography.SHA256.Create())
-            return BitConverter.ToString(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(a.Id+"|"+a.HasIpv4+"|"+a.HasIpv6+"|"+string.Join(",",a.CurrentDns)))).Replace("-","");
+            return BitConverter.ToString(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(text))).Replace("-","");
     }
+
+    static string DnsSnapshot(DnsAdapterInfo a){
+        return HashDnsState(a.Id+"|"+a.Ipv4Index+"|"+a.Ipv6Index+"|"+string.Join(",",a.CurrentDns)+
+            "|"+string.Join(",",a.StaticIpv4)+"|"+string.Join(",",a.StaticIpv6));
+    }
+
+    sealed class DnsSelection {
+        internal readonly DnsAdapterInfo Adapter;
+        internal readonly DnsProbeRoutes Routes;
+        internal readonly string Network, Snapshot;
+
+        internal DnsSelection(Guid id) {
+            var context=DnsDirectConnection();
+            Adapter=DnsSystem.ReadAdapter(id);
+            if(!Adapter.HasIpv4&&!Adapter.HasIpv6)
+                throw new InvalidOperationException("Проверка на этом адаптере недоступна.");
+            Routes=DnsProbes.ReadRoutes(Adapter);
+            Network=HashDnsState(context.Fingerprint+"|"+Routes.Signature);
+            Snapshot=DnsSnapshot(Adapter);
+        }
+
+        internal Task<DnsProbeResult[][]> Probe(PublicDnsProvider[] providers) {
+            return Task.WhenAll(ProbeFamily(Adapter.HasIpv4,false,providers),ProbeFamily(Adapter.HasIpv6,true,providers));
+        }
+
+        Task<DnsProbeResult[]> ProbeFamily(bool supported,bool ipv6,PublicDnsProvider[] providers) {
+            return supported?DnsProbes.Run(Routes,providers,ipv6,CancellationToken.None):Task.FromResult(new DnsProbeResult[0]);
+        }
+
+        internal void Verify(string network,string snapshot) {
+            if(Network!=network || Snapshot!=snapshot)
+                throw new InvalidOperationException("Параметры выбранного адаптера или маршрут изменились. Повторите подбор DNS.");
+        }
+    }
+
     async Task FindAndApplyDns() {
         var adapter=SelectedDnsAdapter();
-        if(adapter==null||dnsWorking||busy||trialCancellation!=null)return;
+        if(!CanChangeDns||adapter==null||adapter.ReadError!=null)return;
         dnsWorking=true;
         dnsMessage="Сравниваем публичные DNS по ответам для выбранных сервисов…";
         NotifyDnsPage();
         PublicDnsProvider selected=null;
-        string fingerprint=null;
+        DnsSelection original=null;
         try {
-            var original=await Task.Run(()=>DnsDirectConnection());
-            var v4Task=adapter.HasIpv4?DnsProbes.Run(CancellationToken.None,false):Task.FromResult(new DnsProbeResult[0]);
-            var v6Task=adapter.HasIpv6?DnsProbes.Run(CancellationToken.None,true):Task.FromResult(new DnsProbeResult[0]);
-            await Task.WhenAll(v4Task,v6Task);
-            var v4=v4Task.Result;
-            var v6=v6Task.Result;
-            var usable=(adapter.HasIpv4?v4:v6).FirstOrDefault(row=>FullDnsCoverage(row)&&
-                (!adapter.HasIpv4||!adapter.HasIpv6||v6.Any(other=>other.Provider.Id==row.Provider.Id&&FullDnsCoverage(other))));
+            original=await Task.Run(()=>new DnsSelection(adapter.Id));
+            original.Verify(original.Network,DnsSnapshot(adapter));
+            var results=await original.Probe(DnsProbes.Providers);
+            var v4=results[0];
+            var v6=results[1];
+            var usable=(original.Adapter.HasIpv4?v4:v6).FirstOrDefault(row=>FullDnsCoverage(row)&&
+                (!original.Adapter.HasIpv4||!original.Adapter.HasIpv6||v6.Any(other=>other.Provider.Id==row.Provider.Id&&FullDnsCoverage(other))));
             string comparison=string.Join(" · ",new[]{FormatDnsResults(v4,"IPv4"),FormatDnsResults(v6,"IPv6")}.Where(value=>value.Length>0));
             if(usable==null){
-                dnsMessage="Полный результат не подтверждён ни у одного DNS. Параметры адаптера сохранены.";
+                dnsMessage=v4.Concat(v6).All(row=>row.RouteUnavailable)
+                    ?"Проверка на этом адаптере недоступна."
+                    :"Полный результат не подтверждён ни у одного DNS. Параметры адаптера сохранены.";
                 if(comparison.Length>0)dnsMessage+=" "+comparison;
                 return;
             }
-                        var current=await Task.Run(()=>DnsDirectConnection());
-            if(!string.Equals(original.Fingerprint,current.Fingerprint,StringComparison.Ordinal))
-                throw new InvalidOperationException("Сеть изменилась во время подбора. Повторите проверку.");
+            var current=await Task.Run(()=>new DnsSelection(adapter.Id));
+            current.Verify(original.Network,original.Snapshot);
             selected=usable.Provider;
-            fingerprint=original.Fingerprint;
-            dnsMessage=comparison;
         } catch(Exception error){DnsFailure(error);}
         finally {dnsWorking=false;NotifyDnsPage();}
         if(selected==null||adapter.Id!=dnsAdapterId)return;
-        proposal=selected;proposalNetwork=fingerprint;proposalSnapshot=DnsSnapshot(adapter);
+        proposal=selected;proposalNetwork=original.Network;proposalSnapshot=original.Snapshot;
         dnsMessage=null;NotifyDnsPage();
     }
     async Task ConfirmDns(){
         var adapter=SelectedDnsAdapter();var selected=proposal;var fingerprint=proposalNetwork;
-        if(dnsWorking||busy||selected==null||adapter==null||DnsSnapshot(adapter)!=proposalSnapshot)return;
-        proposal=null;
+        if(!CanChangeDns||selected==null||adapter==null||adapter.ReadError!=null||DnsSnapshot(adapter)!=proposalSnapshot)return;
         try {
             if(!EnsureAdministrator("dns-apply:"+adapter.Id.ToString("N")+":"+selected.Id+":"+fingerprint+":"+proposalSnapshot)){
                 dnsMessage="Для применения DNS нужно подтвердить запрос прав Windows.";
                 NotifyDnsPage();
                 return;
             }
+            proposal=null;
             await ApplyDns(adapter.Id,selected,fingerprint,proposalSnapshot);
         } catch(Exception error){DnsFailure(error);}
     }
 
     static bool FullDnsCoverage(DnsProbeResult result) {
-        return result.Total>0&&result.UdpResolved==result.Total&&result.SecondaryResolved==result.Total&&result.Resolved==result.Total;
+        return !result.RouteUnavailable&&result.Total>0&&result.UdpResolved==result.Total&&
+            result.SecondaryResolved==result.Total&&result.Resolved==result.Total;
     }
 
     static string FormatDnsResults(DnsProbeResult[] results,string family) {
         if(results.Length==0)return "";
-        return family+" · "+string.Join(", ",results.Select(result=>
-            result.Provider.Name+" "+result.UdpResolved+"/"+result.Total+
-            (result.UdpResolved>0&&result.UdpMedianMilliseconds>=0?" ("+result.UdpMedianMilliseconds+" мс)":"")));
+        if(results.All(result=>result.RouteUnavailable))return family+" · Проверка на этом адаптере недоступна";
+        return family+" · "+string.Join(", ",results.Select(result=>result.Provider.Name+" "+
+            (result.RouteUnavailable?"привязка недоступна":result.UdpResolved+"/"+result.Total+" DNS, "+
+                result.Resolved+"/"+result.Total+" "+DnsProbes.EncryptedProtocol+
+                (result.UdpResolved>0&&result.UdpMedianMilliseconds>=0?" ("+result.UdpMedianMilliseconds+" мс)":""))));
     }
     static NetworkContext DnsDirectConnection() {
         var network=NetworkContext.Read();
@@ -84,39 +122,55 @@ partial class Program {
         busy=true;
         dnsWorking=true;
         dnsAdapterId=id;
-        dnsMessage="Применяем "+provider.Name+" и проверяем ответы Windows…";
+        dnsAccess=null;lookupNote=null;
+        dnsMessage="Применяем "+provider.Name+" и проверяем ответы на выбранном адаптере…";
         NotifyDnsPage();
         try {
-            var original=await Task.Run(()=>DnsDirectConnection());
-            if(!string.Equals(original.Fingerprint,fingerprint,StringComparison.Ordinal))
-                throw new InvalidOperationException("Сеть изменилась после подбора. Повторите проверку DNS.");
-            var before=await DnsAccessCheck.SystemResolution(CancellationToken.None);
             await Task.Run(()=>{
-                var current= DnsDirectConnection();
-                if(!string.Equals(original.Fingerprint,current.Fingerprint,StringComparison.Ordinal))
-                    throw new InvalidOperationException("Сеть изменилась перед применением DNS. Повторите подбор.");
-                var adapter=DnsSystem.ListAdapters().FirstOrDefault(item=>item.Id==id);
-                if(adapter==null)throw new InvalidOperationException("Выбранный сетевой адаптер больше недоступен.");
-                if(DnsSnapshot(adapter)!=snapshot)throw new InvalidOperationException("Адреса адаптера изменились. Повторите подбор DNS.");
-                DnsSystem.Apply(core.Home,id,adapter.HasIpv4?provider.IPv4:null,adapter.HasIpv6?provider.IPv6:null,()=>{
-                    DnsDirectConnection();
-                    var after=DnsAccessCheck.SystemResolution(CancellationToken.None).GetAwaiter().GetResult();
-                    string reason=DnsAccessCheck.Regression(before,after);
-                    if(reason!=null)throw new InvalidOperationException(reason);
-                });
+                var before=new DnsSelection(id);
+                before.Verify(fingerprint,snapshot);
+                DnsSystem.Apply(core.Home,id,before.Adapter.HasIpv4?provider.IPv4:null,before.Adapter.HasIpv6?provider.IPv6:null,
+                    ()=>new DnsSelection(id).Verify(fingerprint,snapshot),
+                    ()=>VerifyAppliedDns(id,before,provider),ConfirmLegacyDns);
             });
             core.Log("DNS изменён: "+provider.Name+".");
-            dnsMessage="Применён "+provider.Name+". Можно восстановить прежние параметры.";
-            await ReadDnsAdapters();
-            try {dnsAccess=await DnsAccessCheck.Check(CancellationToken.None);}
-            catch(Exception error){core.Log("[Ошибка] Проверка сервисов после настройки DNS: "+error.GetBaseException().Message);}
+            dnsMessage="Подтверждён "+provider.Name+" на выбранном адаптере."+
+                (DnsSystem.HasBackup(core.Home,id)?" Можно восстановить прежние параметры.":"");
+            try {
+                dnsAccess=await DnsAccessCheck.Check(CancellationToken.None);
+                lookupNote="Проверка сервисов завершена.";
+            } catch(Exception error){
+                lookupNote="Не удалось проверить сервисы после настройки DNS. "+error.GetBaseException().Message;
+                core.Log("[Ошибка] "+lookupNote);
+            }
         } catch(Exception error){DnsFailure(error);}
         finally {busy=false;dnsWorking=false;NotifyDnsPage();Refresh();LoadDnsAdapters();}
     }
 
+    static void VerifyAppliedDns(Guid id,DnsSelection before,PublicDnsProvider provider) {
+        var after=new DnsSelection(id);
+        if(after.Routes.Signature!=before.Routes.Signature ||
+            after.Adapter.Ipv4Index!=before.Adapter.Ipv4Index || after.Adapter.Ipv6Index!=before.Adapter.Ipv6Index)
+            throw new InvalidOperationException("Маршрут выбранного адаптера изменился во время применения DNS.");
+        var measured=after.Probe(new[]{provider}).GetAwaiter().GetResult();
+        for(int i=0;i<measured.Length;i++) {
+            if(measured[i].Length>0 && !FullDnsCoverage(measured[i][0]))
+                throw new InvalidOperationException("Не удалось подтвердить ответы новых DNS через выбранный адаптер по "+
+                    (i==0?"IPv4":"IPv6")+".");
+        }
+        new DnsSelection(id).Verify(after.Network,after.Snapshot);
+    }
+
+    bool ConfirmLegacyDns(string addresses) {
+        return w.Dispatcher.Invoke(()=>MessageBox.Show(w,
+            "Перенести прежнюю копию DNS из профиля "+Environment.UserName+
+            " в общее хранилище для восстановления на этом компьютере?\n\n"+addresses,
+            "Резервная копия DNS",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)==MessageBoxResult.Yes);
+    }
+
     async Task RestoreDns() {
         var adapter=SelectedDnsAdapter();
-        if(adapter==null||busy||dnsWorking||trialCancellation!=null)return;
+        if(!CanChangeDns||adapter==null||adapter.ReadError!=null)return;
         try {
             if(!EnsureAdministrator("dns-restore:"+adapter.Id.ToString("N"))){
                 dnsMessage="Для восстановления DNS нужно подтвердить запрос прав Windows.";
@@ -132,14 +186,13 @@ partial class Program {
         busy=true;
         dnsWorking=true;
         dnsAdapterId=id;
+        dnsAccess=null;lookupNote=null;
         dnsMessage="Восстанавливаем прежние параметры DNS…";
         NotifyDnsPage();
         try {
-            await Task.Run(()=>DnsSystem.Restore(core.Home,id));
+            await Task.Run(()=>DnsSystem.Restore(core.Home,id,ConfirmLegacyDns));
             dnsMessage="Прежние параметры DNS восстановлены.";
-            dnsAccess=null;
             core.Log("Восстановлены прежние параметры DNS.");
-            await ReadDnsAdapters();
         } catch(Exception error){DnsFailure(error);}
         finally {busy=false;dnsWorking=false;NotifyDnsPage();Refresh();LoadDnsAdapters();}
     }
