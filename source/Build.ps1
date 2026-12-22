@@ -1,4 +1,4 @@
-param([string]$Output="..\release\ZapretDesk-2.1.1.exe", [switch]$Verify)
+param([string]$Output="..\release\ZapretDesk-2.1.2.exe", [switch]$Verify)
 $ErrorActionPreference="Stop"
 Push-Location $PSScriptRoot
 try {

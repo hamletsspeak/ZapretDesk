@@ -8,7 +8,7 @@
     <EnableDefaultPageItems>false</EnableDefaultPageItems>
     <ApplicationManifest>app.sdk.manifest</ApplicationManifest>
     <ApplicationIcon>Icons/ZapretDesk.ico</ApplicationIcon>
-    <Version>2.1.1</Version>
+    <Version>2.1.2</Version>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)' == 'Verify'">
     <AssemblyName>DeskTests</AssemblyName>

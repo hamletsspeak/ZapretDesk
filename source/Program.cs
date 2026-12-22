@@ -32,20 +32,36 @@ partial class Program {
                 return;
             }
             string resume=ReadResume(args);
-            using(var activate=OpenInstance(resume)) {
+            Guid updateId=Guid.Empty;
+            Program desk=null;
+            if(args.Length==2&&args[0]=="--after-update"){
+                if(StrategyTrials.IsElevated()||!Guid.TryParseExact(args[1],"N",out updateId)||updateId==Guid.Empty)return;
+                desk=PrepareUpdatedWindow(updateId,new DeskCore());
+            }
+            using(var activate=OpenInstance(resume,desk!=null)) {
                 if(activate==null)return;
-                var app=new Application();
-                var desk=new Program(new DeskCore());
+                var app=Application.Current??new Application();
+                if(desk==null)desk=new Program(new DeskCore());
                 var registration=System.Threading.ThreadPool.RegisterWaitForSingleObject(activate,
                     (state,timedOut)=>app.Dispatcher.BeginInvoke(new Action(desk.Restore)),null,-1,false);
-                try {desk.Run(app,resume);} finally {registration.Unregister(null);}
+                try {desk.Run(app,resume,updateId);} finally {registration.Unregister(null);}
             }
         } catch(Exception error){MessageBox.Show(error.GetBaseException().Message,"Zapret Desk");}
     }
 
-    static System.Threading.EventWaitHandle OpenInstance(string resume) {
+    internal static Program PrepareUpdatedWindow(Guid id,DeskCore data) {
+        using(var ready=System.Threading.EventWaitHandle.OpenExisting(DeskUpdate.ReadyEvent(id))){
+            new Application();
+            var desk=new Program(data);
+            desk.LoadWindow();
+            ready.Set();
+            return desk;
+        }
+    }
+
+    static System.Threading.EventWaitHandle OpenInstance(string resume,bool updated) {
         var deadline=Stopwatch.StartNew();
-        bool continuing=resume!=null && StrategyTrials.IsElevated();
+        bool continuing=updated || (resume!=null && StrategyTrials.IsElevated());
         do {
             bool first;
             var activate=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,ActivationEvent,out first);
@@ -73,8 +89,8 @@ partial class Program {
         }
         LoadIcons();
     }
-    void Run(Application app,string resume){
-        LoadWindow();
+    void Run(Application app,string resume,Guid updateId){
+        if(w==null)LoadWindow();
         w.AddHandler(Button.ClickEvent,new RoutedEventHandler(Click));
         using (var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("ZapretDesk.ico"))
         using (var icon=new System.Drawing.Icon(stream, 32, 32)) {
@@ -110,6 +126,7 @@ partial class Program {
         RoutedEventHandler startup=null;
         startup=async (sender,args)=>{
             w.Loaded-=startup;
+            if(updateId!=Guid.Empty)await DeskUpdate.RemoveBackup(updateId);
             await Task.WhenAll(WarmTelegram(),StartConnectionUi(resume));
         };
         w.Loaded+=startup;
@@ -210,7 +227,7 @@ partial class Program {
 #else
         Set("TitleText",titles[index]);
 #endif
-        Set("Subtitle",new[]{"Состояние движка, параметры сети и доступность сайтов.","Каталог Flowseal обновляется автоматически при запуске.","Проверка движка, службы и сети.","Сетевые инструменты Windows.","Управление зарегистрированной службой Windows.","Оформление и поведение приложения.","Релизы сетевого движка и стратегий Flowseal.","Последние 100 событий, начиная с самых новых.","Локальный прокси Flowseal для Telegram Desktop.","Подбор DNS и проверка доступа к ИИ‑сервисам, TikTok и Instagram."}[index]);
+        Set("Subtitle",new[]{"Состояние движка, параметры сети и доступность сайтов.","Каталог Flowseal обновляется автоматически при запуске.","Проверка движка, службы и сети.","Сетевые инструменты Windows.","Управление зарегистрированной службой Windows.","Оформление и поведение приложения.","Обновления Zapret Desk и каталога Flowseal.","Последние 100 событий, начиная с самых новых.","Локальный прокси Flowseal для Telegram Desktop.","Подбор DNS и проверка доступа к ИИ‑сервисам, TikTok и Instagram."}[index]);
         Find<StackPanel>("Dashboard").Visibility=index==0?Visibility.Visible:Visibility.Collapsed;
         var sub=Find<Border>("Sub");sub.Visibility=index==0?Visibility.Collapsed:Visibility.Visible;
         (index==0?(UIElement)Find<StackPanel>("Dashboard"):sub).BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(.55,1,TimeSpan.FromMilliseconds(150)));

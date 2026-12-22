@@ -12,6 +12,20 @@ using System.ServiceProcess;
 static partial class DeskTests {
     [STAThread]
     static int Main(string[] args) {
+#if !NET10_0_OR_GREATER
+        if (args.Length == 2 && args[0] == "--after-update") {
+            try {
+                var id = Guid.ParseExact(args[1], "N");
+                Program.PrepareUpdatedWindow(id, new DeskCore(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "test-profile")));
+                DeskUpdate.RemoveBackup(id).GetAwaiter().GetResult();
+                return 0;
+            } catch (Exception error) { Console.Error.WriteLine(error); return 1; }
+        }
+        if (args.Length == 1 && args[0] == "--check-rollback") {
+            try { CheckRunningRollback(); return 0; }
+            catch (Exception error) { Console.Error.WriteLine(error); return 1; }
+        }
+#endif
         if (args.Length == 1 && args[0] == "--check-environment") {
             string windows = Path.GetDirectoryName(Environment.SystemDirectory);
             return Environment.GetEnvironmentVariable("PATH") == Environment.SystemDirectory &&
@@ -26,6 +40,7 @@ static partial class DeskTests {
         Directory.CreateDirectory(home);
         try {
             CheckProcess(home);
+            CheckDeskUpdates(home);
             CheckDns(home);
             CheckService();
             CheckTelegram(home);
@@ -263,6 +278,25 @@ partial class Program {
                     root.Arrange(new Rect(size));
                     root.UpdateLayout();
                     if (width == 360) CheckButtonBounds(pageRoot, index);
+                    if (index == 6) {
+                        var commands = Descendants<Button>(Panel).Where(b => (b.Content as string) == "Проверить обновления").ToArray();
+                        DeskTests.Require(commands.Length == 2 && commands.All(b => b.IsEnabled),
+                            "Desk and Flowseal need independent update actions");
+                        deskUpdate = DeskTests.NewDeskUpdate();
+                        Navigate(6);
+                        string label = DeskUpdate.InstallRestriction() == null ? "Установить 2.10.0" : "Скачать 2.10.0 ↗";
+                        var install = Descendants<Button>(Panel).Single(b => (b.Content as string) == label);
+                        busy = true;
+                        refreshKit();
+                        DeskTests.Require(!install.IsEnabled, "Update enabled during a system operation");
+                        busy = false;
+                        refreshKit();
+                        DeskTests.Require(install.IsEnabled, "Cannot install the available Desk update");
+                        deskUpdate = null;
+                        Navigate(6);
+                        pageRoot.BeginAnimation(UIElement.OpacityProperty, null);
+                        root.UpdateLayout();
+                    }
                     if (index == 1) {
                         DeskTests.Require(Descendants<TextBlock>(Panel).Any(t => t.Text.Contains("general (ALT7)")),
                             "Catalog did not show the service profile");

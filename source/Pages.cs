@@ -216,9 +216,84 @@ partial class Program {
         }catch(Exception ex){available=null;syncStatus="Ошибка проверки · "+ex.GetBaseException().Message;}
         finally{checkingRelease=false;if(page==6||page==1)Navigate(page);}
     }
+    DeskUpdate deskUpdate;
+    string deskUpdateStatus;
+    bool checkingDesk,installingDesk;
+
+    async Task CheckDeskUpdate(){
+        if(checkingDesk||installingDesk)return;
+        checkingDesk=true;
+        deskUpdateStatus=null;
+        deskUpdate=null;
+        Navigate(6);
+        try {
+            deskUpdate=await DeskUpdate.Check(new Version(AppVersion));
+            deskUpdateStatus=deskUpdate==null?"Новых версий нет.":"Доступна версия "+deskUpdate.Version+".";
+        } catch(Exception error) {
+            deskUpdateStatus="Ошибка проверки: "+error.Message;
+        } finally {
+            checkingDesk=false;
+            if(w.IsLoaded&&page==6)Navigate(6);
+        }
+    }
+
+    bool CanInstallDesk {
+        get {return !busy&&!syncing&&!checkingDesk&&trialCancellation==null&&telegramOperation==null&&!dnsWorking;}
+    }
+
+    async Task InstallDeskUpdate(){
+        var update=deskUpdate;
+        if(update==null||!CanInstallDesk)return;
+        if(DeskUpdate.InstallRestriction()!=null){
+            OpenDeskRelease(update.Url);
+            return;
+        }
+        if(MessageBox.Show(w,"Скачать и установить Zapret Desk "+update.Version+" с GitHub?\n\n"+
+            "Программа заменит текущий EXE и перезапустится. Настройки сохранятся. "+
+            "Временный профиль и локальный Telegram-прокси остановятся. Служба Windows продолжит работу.",
+            "Обновление Zapret Desk",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
+        if(!CanInstallDesk)return;
+        busy=installingDesk=true;
+        deskUpdateStatus="Загружаем обновление и проверяем SHA-256…";
+        Navigate(6);
+        w.IsEnabled=false;
+        try {
+            await update.Install();
+        } catch(Exception error) {
+            deskUpdateStatus="Обновление не установлено. "+error.Message;
+            core.Log("[Ошибка] "+deskUpdateStatus);
+            deskUpdate=null;
+        } finally {
+            w.IsEnabled=true;
+            busy=installingDesk=false;
+        }
+        if(deskUpdate!=null)ExitDesk();
+        else if(page==6)Navigate(6);
+    }
+
+    void OpenDeskRelease(string url){
+        try {Open(url);}
+        catch(Exception error){DisplayAutomationError(error);}
+    }
+
     void Updates(){
-        var desk=Setting("Zapret Desk","Установлено   "+AppVersion);
-        Txt(desk,"Обновляется вручную",16,false,"Muted");
+        string restriction=deskUpdate==null?null:DeskUpdate.InstallRestriction();
+        string hint="Установлено   "+AppVersion;
+        if(deskUpdateStatus!=null)hint+="\n"+deskUpdateStatus;
+        if(restriction!=null&&!installingDesk)hint+=" "+restriction;
+        var desk=Setting("Zapret Desk",hint);
+        string label="Проверить обновления";
+        if(checkingDesk)label="Проверяем…";
+        else if(installingDesk)label="Устанавливаем…";
+        else if(deskUpdate!=null)label=restriction==null?"Установить "+deskUpdate.Version:"Скачать "+deskUpdate.Version+" ↗";
+        var deskButton=Btn(desk,label,true);
+        AutomationProperties.SetName(deskButton,deskButton.Content+" · Zapret Desk");
+        deskButton.Click+=async delegate{
+            if(deskUpdate==null)await CheckDeskUpdate();
+            else await InstallDeskUpdate();
+        };
+        var releases=Btn(desk,"GitHub ↗");
+        releases.Click+=delegate{OpenDeskRelease(DeskUpdate.Releases);};
         var flow=Setting("Flowseal","Установлено   "+(core.Settings.Release??"—"));
         var check=Btn(flow,checkingRelease?"Проверяем…":"Проверить обновления",true);
         check.Click+=async delegate{await CheckRelease();};
@@ -234,6 +309,7 @@ partial class Program {
             install.Click+=async delegate{await SyncFlowseal(target);};
         }
         refreshKit=delegate{
+            deskButton.IsEnabled=deskUpdate==null?!checkingDesk&&!installingDesk:CanInstallDesk;
             check.IsEnabled=!checkingRelease&&!syncing&&trialCancellation==null&&!busy;
             if(install!=null)install.IsEnabled=check.IsEnabled;
         };

@@ -4,11 +4,11 @@
 
 Управление WinWS, стратегиями Flowseal и сетевой диагностикой в одном приложении Windows.
 
-![Версия 2.1.1](https://img.shields.io/badge/version-2.1.1-4b6f36)
+![Версия 2.1.2](https://img.shields.io/badge/version-2.1.2-4b6f36)
 ![Windows](https://img.shields.io/badge/platform-Windows-315b7d)
 ![C sharp](https://img.shields.io/badge/language-C%23-68217a)
 
-[**Скачать Zapret Desk 2.1.1 для Windows (.exe)**](https://github.com/hamletsspeak/ZapretDesk/releases/download/v2.1.1/ZapretDesk-2.1.1.exe) · [Руководство пользователя](source/README.md)
+[**Скачать Zapret Desk 2.1.2 для Windows (.exe)**](https://github.com/hamletsspeak/ZapretDesk/releases/download/v2.1.2/ZapretDesk-2.1.2.exe) · [GitHub Releases](https://github.com/hamletsspeak/ZapretDesk/releases/latest) · [Руководство пользователя](source/README.md)
 
 ## Возможности
 
@@ -22,18 +22,22 @@
 
 ## Быстрый запуск
 
-1. Скачайте `ZapretDesk-2.1.1.exe` в разделе **Assets** на [странице выпуска](https://github.com/hamletsspeak/ZapretDesk/releases/tag/v2.1.1). Для Windows 10/11 с .NET Framework 4.8 или новее достаточно этого файла.
+1. Скачайте `ZapretDesk-2.1.2.exe` по ссылке выше. Для Windows 10/11 с .NET Framework 4.8 или новее достаточно этого файла.
 2. Если открыта предыдущая версия, закройте её через **Выход из Zapret Desk** в меню трея. Дважды щёлкните скачанный EXE.
 3. Программа покажет состояние WinWS и загрузит каталог Flowseal через интернет. На новом компьютере выберите стратегию и нажмите **Запустить**. Для постоянной работы откройте **Настройки → Служба → Установить службу** и подтвердите запрос Windows.
 
 Крестик скрывает окно в системный трей. Сворачивание отправляет окно в трей или на панель задач в зависимости от настройки. Повторный запуск EXE открывает то же окно. Служба Windows продолжает работать и после команды **Выход из Zapret Desk** в меню трея.
 
+## Обновление программы
+
+В **Настройки → Обновления → Zapret Desk** нажмите **Проверить обновления**. Если доступна новая версия, нажмите **Установить** и подтвердите перезапуск. Запускайте EXE без прав администратора из папки с доступом на запись. Имя файла и настройки сохранятся. Для перехода с версии 2.1.1 или более ранней версии скачайте EXE вручную один раз.
+
 ## Проверка загрузки
 
-SHA-256 файла `ZapretDesk-2.1.1.exe`:
+SHA-256 файла `ZapretDesk-2.1.2.exe`:
 
 ```text
-FFD765FCAAAEF029D3921C6531DEF6A3B513FBEEB483CDED7C10169F91D5E9B7
+5B31A2AC8E6325446A23AF4757021F4A9702B6DC44A6A03090EF08E875002352
 ```
 
 ## Сборка
@@ -45,7 +49,7 @@ cd source
 .\Build.ps1
 ```
 
-Скрипт обновляет `release\ZapretDesk-2.1.1.exe`. После пересборки сверьте SHA-256 перед публикацией.
+Скрипт обновляет `release\ZapretDesk-2.1.2.exe`. После пересборки сверьте SHA-256 перед публикацией.
 
 Подробности по использованию, хранению настроек и устранению проблем находятся в [руководстве пользователя](source/README.md).
 
@@ -56,5 +60,5 @@ cd source
 ## Репозиторий
 
 - [Исходный код](source/)
-- [Готовая сборка в репозитории](release/ZapretDesk-2.1.1.exe)
+- [Готовая сборка в репозитории](release/ZapretDesk-2.1.2.exe)
 - [Руководство пользователя](source/README.md)

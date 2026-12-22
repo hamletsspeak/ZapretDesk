@@ -3,7 +3,6 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Net;
 using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Runtime.Serialization.Json;
@@ -50,19 +49,6 @@ internal static class TelegramProxyRelease {
     internal const long MaxBinarySize = 128L * 1024 * 1024;
     static readonly Regex TagPattern = new Regex(@"^v?\d+(?:\.\d+){1,3}(?:[-+][\w.-]{1,32})?$", RegexOptions.CultureInvariant);
     static readonly Regex DigestPattern = new Regex(@"^[a-fA-F0-9]{64}$", RegexOptions.CultureInvariant);
-    static readonly HttpClient Client = MakeClient();
-
-    static HttpClient MakeClient() {
-#if !NET10_0_OR_GREATER
-        ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-#endif
-        var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) {
-            Timeout = TimeSpan.FromSeconds(30),
-            MaxResponseContentBufferSize = 2 * 1024 * 1024
-        };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("ZapretDesk");
-        return client;
-    }
 
     internal static async Task<TelegramProxyBinary> GetLatestAsync(string dataDirectory, CancellationToken cancellationToken) {
         cancellationToken.ThrowIfCancellationRequested();
@@ -87,7 +73,7 @@ internal static class TelegramProxyRelease {
         Directory.CreateDirectory(stage);
         try {
             string stagedBinary = Path.Combine(stage, assetName);
-            await Download(release, stagedBinary, cancellationToken).ConfigureAwait(false);
+            await GitHubAssets.Download(release.Url, release.Size, stagedBinary, cancellationToken).ConfigureAwait(false);
             if (!Verify(stagedBinary, release))
                 throw new IOException("TG WS Proxy не прошёл проверку SHA-256 или архитектуры.");
             File.WriteAllLines(Path.Combine(stage, CacheManifest), release.ToLines(), Encoding.UTF8);
@@ -147,7 +133,7 @@ internal static class TelegramProxyRelease {
 
     static async Task<Release> GetMetadata(string assetName, CancellationToken token) {
         try {
-            using (var response = await Client.GetAsync(LatestApi, token).ConfigureAwait(false)) {
+            using (var response = await GitHubAssets.Client.GetAsync(LatestApi, token).ConfigureAwait(false)) {
                 if (!response.IsSuccessStatusCode)
                     throw new IOException("GitHub вернул HTTP " + (int)response.StatusCode + " при проверке релиза TG WS Proxy.");
                 var bytes = await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
@@ -186,63 +172,6 @@ internal static class TelegramProxyRelease {
 
     static string StripDigestPrefix(string value) {
         return value != null && value.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) ? value.Substring(7) : null;
-    }
-
-    static async Task Download(Release release, string destination, CancellationToken cancellationToken) {
-        using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)) {
-            deadline.CancelAfter(TimeSpan.FromMinutes(3));
-            try {
-                using (var response = await OpenAsset(release.Url, deadline.Token).ConfigureAwait(false)) {
-                    using (var source = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
-                    using (var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true)) {
-                        byte[] buffer = new byte[65536];
-                        long total = 0;
-                        int count;
-                        while ((count = await source.ReadAsync(buffer, 0, buffer.Length, deadline.Token).ConfigureAwait(false)) != 0) {
-                            total += count;
-                            if (total > release.Size) throw new IOException("Размер TG WS Proxy не соответствует данным GitHub.");
-                            await output.WriteAsync(buffer, 0, count, deadline.Token).ConfigureAwait(false);
-                        }
-                        if (total != release.Size) throw new IOException("Загрузка TG WS Proxy прервалась до завершения.");
-                    }
-                }
-            } catch (OperationCanceledException) {
-                cancellationToken.ThrowIfCancellationRequested();
-                throw new IOException("Истекло время загрузки TG WS Proxy.");
-            }
-        }
-    }
-
-    static async Task<HttpResponseMessage> OpenAsset(string url, CancellationToken token) {
-        var current = new Uri(url);
-        for (int step = 0; step < 5; step++) {
-            var response = await Client.GetAsync(current, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
-            if (response.IsSuccessStatusCode) return response;
-            using (response) {
-                var location = response.Headers.Location;
-                var code = (int)response.StatusCode;
-                if (code != 301 && code != 302 && code != 303 && code != 307 && code != 308)
-                    response.EnsureSuccessStatusCode();
-                if (location == null) throw new IOException("GitHub не указал адрес файла TG WS Proxy.");
-                current = new Uri(current, location);
-                if (!IsGitHubAssetHost(current))
-                    throw new IOException("GitHub перенаправил загрузку TG WS Proxy на неподдерживаемый адрес.");
-            }
-        }
-        throw new IOException("GitHub вернул слишком много перенаправлений для файла TG WS Proxy.");
-    }
-
-    static bool IsGitHubAssetHost(Uri address) {
-        if (address.Scheme != Uri.UriSchemeHttps || address.Port != 443 || address.UserInfo.Length != 0) return false;
-        switch (address.IdnHost.ToLowerInvariant()) {
-            case "github.com":
-            case "release-assets.githubusercontent.com":
-            case "objects.githubusercontent.com":
-            case "github-releases.githubusercontent.com":
-                return true;
-            default:
-                return false;
-        }
     }
 
     static bool Verify(string path, Release release) {
